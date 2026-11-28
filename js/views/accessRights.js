@@ -1,320 +1,308 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
-import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
-import { scoped, NIL_UUID } from '../tenant.js';
+import { hasRight, myRights } from '../components/permissions.js';
+import {
+  RIGHT_GROUPS, POS_RIGHTS, BACKOFFICE_RIGHT_KEYS, POS_RIGHT_KEYS,
+  fetchAccessRoles, expandRights, slugify,
+} from '../components/rights.js';
 
-export async function mount(container) {
-  let activeTab = 'roles'; // 'roles' | 'staff'
-  let unsubs = [];
+// ---------------------------------------------------------------------------
+// Roles & permissions
+//   #access-rights              the list
+//   #access-rights?new=1        create a role   (&back=employees%3Fnew%3D1 returns there afterwards)
+//   #access-rights?edit=<id>    edit a role (system roles open read-only)
+// A role = POS access and/or Back office access + the rights it carries.
+// ---------------------------------------------------------------------------
+
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function setTitle(text) {
+  const el = document.getElementById('current-view-title');
+  if (el) el.textContent = text;
+}
+
+export async function mount(container, _tab, query) {
+  const editId = query?.get('edit') || null;
+  const isNew = query?.get('new') === '1';
+  const back = query?.get('back') || 'access-rights';
+  if (isNew || editId) return mountForm(container, editId, back);
+  return mountList(container);
+}
+
+// ===========================================================================
+// LIST
+// ===========================================================================
+async function mountList(container) {
+  setTitle('Roles & permissions');
+  const canManage = hasRight('roles.manage');
+  let roles = [];
+  let counts = {};
+  let search = '';
 
   container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Access Control & User Roles</h3>
+    <div class="chart-box" style="padding:0;">
+      <div class="page-toolbar">
+        <div>${canManage ? '<button class="btn btn-teal-primary" id="btn-add-role">Add role</button>' : ''}</div>
+        <div class="toolbar-icons">
+          <input type="search" class="toolbar-search hidden" id="role-search" placeholder="Search roles" />
+          <button type="button" class="toolbar-icon-btn" id="role-search-toggle" title="Search"><i data-lucide="search"></i></button>
+          <button type="button" class="toolbar-icon-btn" id="role-refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
+        </div>
       </div>
-      <div id="access-actions-container"></div>
-    </div>
+      <div id="roles-table" style="overflow-x:auto;"></div>
+    </div>`;
+  if (window.lucide) window.lucide.createIcons({ root: container });
 
-    <!-- Submenu Navigation Tabs -->
-    <div style="display:flex; gap:8px; border-bottom:1px solid var(--border-subtle); margin-bottom:20px; overflow-x:auto;">
-      <button class="date-chip active" data-access-tab="roles">System Roles & Permissions</button>
-      <button class="date-chip" data-access-tab="staff">Staff Access Assignments</button>
-    </div>
+  const tableEl = container.querySelector('#roles-table');
+  const searchEl = container.querySelector('#role-search');
 
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="access-table-content"></div>
-    </div>
-  `;
+  const addBtn = container.querySelector('#btn-add-role');
+  if (addBtn) addBtn.onclick = () => { window.location.hash = '#access-rights?new=1'; };
+  container.querySelector('#role-refresh').onclick = () => load();
+  container.querySelector('#role-search-toggle').onclick = () => {
+    searchEl.classList.toggle('hidden');
+    if (!searchEl.classList.contains('hidden')) searchEl.focus();
+    else { search = ''; searchEl.value = ''; render(); }
+  };
+  searchEl.oninput = () => { search = searchEl.value.trim().toLowerCase(); render(); };
 
-  // Bind tab navigation
-  container.querySelectorAll('[data-access-tab]').forEach((btn) => {
-    btn.onclick = () => {
-      container.querySelectorAll('[data-access-tab]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      activeTab = btn.dataset.accessTab;
-      loadActiveTab();
+  async function load() {
+    tableEl.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading roles...</p>';
+    const [{ roles: list, error }, profRes] = await Promise.all([
+      fetchAccessRoles(),
+      supabase.from('profiles').select('id, role, role_id'),
+    ]);
+    if (error) {
+      tableEl.innerHTML = `<p style="padding:20px; color:var(--color-danger);">Roles are not set up yet. Run the 20261128 migration in Supabase first. (${esc(error.message)})</p>`;
+      return;
+    }
+    roles = list;
+    counts = {};
+    const keyOf = { admin: 'administrator', owner: 'administrator', manager: 'manager', cashier: 'cashier', staff: 'cashier' };
+    (profRes.data || []).forEach((p) => {
+      const r = roles.find((x) => x.id === p.role_id) || roles.find((x) => x.is_system && x.role_key === keyOf[p.role]);
+      if (r) counts[r.id] = (counts[r.id] || 0) + 1;
+    });
+    render();
+  }
+
+  function render() {
+    const items = roles.filter((r) => !search || r.name.toLowerCase().includes(search));
+    if (!items.length) {
+      tableEl.innerHTML = '<div style="padding:48px 24px; text-align:center; color:var(--text-subtle);">No roles found.</div>';
+      return;
+    }
+    tableEl.innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>User role</th><th>Access</th><th>Employees</th></tr></thead>
+        <tbody>
+          ${items.map((r) => `
+            <tr class="row-clickable" data-role="${r.id}">
+              <td><strong>${esc(r.name)}</strong>${r.is_system ? ' <span class="badge" style="margin-left:6px;">System</span>' : ''}</td>
+              <td>
+                ${r.pos_access ? '<span class="access-chip">POS</span>' : ''}
+                ${r.backoffice_access ? '<span class="access-chip">BACKOFFICE</span>' : ''}
+              </td>
+              <td>${counts[r.id] || 0}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`;
+    tableEl.querySelectorAll('tr[data-role]').forEach((tr) => {
+      tr.onclick = () => { window.location.hash = `#access-rights?edit=${tr.dataset.role}`; };
+    });
+  }
+
+  await load();
+  return () => {};
+}
+
+// ===========================================================================
+// CREATE / EDIT
+// ===========================================================================
+async function mountForm(container, editId, back) {
+  const isEdit = !!editId;
+  setTitle(isEdit ? 'Edit role' : 'Create role');
+  const goBack = () => { window.location.hash = `#${back}`; };
+
+  if (!hasRight('roles.manage') && !isEdit) {
+    container.innerHTML = '<div class="form-card form-page"><h3>No access</h3><p style="color:var(--text-muted); font-size:0.875rem;">Your role does not include the right to create roles.</p></div>';
+    return;
+  }
+
+  container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
+
+  let role = null;
+  let employeeCount = 0;
+  if (isEdit) {
+    const [{ roles }, cnt] = await Promise.all([
+      fetchAccessRoles(),
+      supabase.from('profiles').select('id', { count: 'exact', head: true }).eq('role_id', editId),
+    ]);
+    role = roles.find((r) => r.id === editId) || null;
+    employeeCount = cnt.count || 0;
+    if (!role) {
+      container.innerHTML = '<div class="form-card form-page"><h3>Role not found</h3><button class="btn btn-outline" onclick="window.location.hash=\'#access-rights\'">Back to roles</button></div>';
+      return;
+    }
+  }
+
+  const readOnly = !!role?.is_system || !hasRight('roles.manage');
+  const own = myRights();
+  const ownAll = own.includes('*');
+  const ownExpanded = expandRights(own);
+  const canGrant = (key) => ownAll || ownExpanded.includes(key);
+
+  const st = {
+    pos: role ? role.pos_access : true,
+    back: role ? role.backoffice_access : false,
+    rights: new Set(role ? (role.rights.includes('*') ? [...BACKOFFICE_RIGHT_KEYS, ...POS_RIGHT_KEYS] : expandRights(role.rights)) : []),
+  };
+
+  const dis = readOnly ? 'disabled' : '';
+
+  container.innerHTML = `
+    <form id="role-form" class="form-page" novalidate>
+      ${role?.is_system ? '<div class="notice-bar"><i data-lucide="info"></i><span>System roles cannot be changed. Create a custom role to choose different rights.</span></div>' : ''}
+
+      <div class="form-card">
+        <h3>${isEdit ? 'Role' : 'Create role'}</h3>
+        <div class="form-group">
+          <label>User role</label>
+          <input type="text" id="role-name" maxlength="60" value="${esc(role?.name || '')}" placeholder="e.g. Supervisor" autocomplete="off" ${dis} />
+        </div>
+
+        <div class="access-toggle-row">
+          <div><strong>POS</strong><span>Employees can log in to the app using their personal PIN code</span></div>
+          <label class="switch"><input type="checkbox" id="role-pos" ${st.pos ? 'checked' : ''} ${dis} /><span class="switch-slider"></span></label>
+        </div>
+        <div class="access-toggle-row">
+          <div><strong>Back office</strong><span>Employees can log in to the back office using their email and password</span></div>
+          <label class="switch"><input type="checkbox" id="role-back" ${st.back ? 'checked' : ''} ${dis} /><span class="switch-slider"></span></label>
+        </div>
+      </div>
+
+      <div class="form-card hidden" id="back-rights-card">
+        <h3>Back office rights</h3>
+        <p class="hint" style="margin-top:-8px; margin-bottom:12px;">View opens the pages. Manage also allows creating, editing and deleting.</p>
+        <table class="rights-table">
+          <thead><tr><th>Module</th><th>View</th><th>Manage</th></tr></thead>
+          <tbody>
+            ${RIGHT_GROUPS.map((g) => `
+              <tr>
+                <td>${esc(g.label)}<small>${esc(g.hint)}</small></td>
+                <td><input type="checkbox" data-right="${g.view}" ${st.rights.has(g.view) ? 'checked' : ''} ${dis || (canGrant(g.view) ? '' : 'disabled')} /></td>
+                <td>${g.manage ? `<input type="checkbox" data-right="${g.manage}" ${st.rights.has(g.manage) ? 'checked' : ''} ${dis || (canGrant(g.manage) ? '' : 'disabled')} />` : ''}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="form-card hidden" id="pos-rights-card">
+        <h3>POS rights</h3>
+        ${POS_RIGHTS.map((r) => `
+          <label class="pos-right-row">
+            <input type="checkbox" data-right="${r.key}" ${st.rights.has(r.key) ? 'checked' : ''} ${dis || (canGrant(r.key) ? '' : 'disabled')} />
+            ${esc(r.label)}
+          </label>`).join('')}
+      </div>
+
+      <div class="form-card">
+        <div class="form-footer">
+          ${isEdit && !role.is_system && hasRight('roles.manage') ? `<div class="footer-left"><button type="button" class="btn btn-outline text-danger" id="btn-delete-role">Delete</button></div>` : ''}
+          <button type="button" class="btn btn-outline" id="btn-cancel">${readOnly ? 'Back' : 'Cancel'}</button>
+          ${readOnly ? '' : `<button type="submit" class="btn btn-teal-primary" id="btn-save">${isEdit ? 'Save' : 'Create'}</button>`}
+        </div>
+      </div>
+    </form>`;
+  if (window.lucide) window.lucide.createIcons({ root: container });
+
+  const $ = (s) => container.querySelector(s);
+  const boxes = () => [...container.querySelectorAll('input[data-right]')];
+
+  function syncCards() {
+    $('#back-rights-card').classList.toggle('hidden', !st.back);
+    $('#pos-rights-card').classList.toggle('hidden', !st.pos);
+  }
+  $('#role-pos').onchange = (e) => { st.pos = e.target.checked; syncCards(); };
+  $('#role-back').onchange = (e) => { st.back = e.target.checked; syncCards(); };
+  syncCards();
+
+  // Manage implies View
+  boxes().forEach((cb) => {
+    cb.onchange = () => {
+      const key = cb.dataset.right;
+      if (cb.checked) st.rights.add(key); else st.rights.delete(key);
+      if (key.endsWith('.manage') && cb.checked) {
+        const viewKey = key.replace(/\.manage$/, '.view');
+        st.rights.add(viewKey);
+        const v = container.querySelector(`input[data-right="${viewKey}"]`);
+        if (v) v.checked = true;
+      }
+      if (key.endsWith('.view') && !cb.checked) {
+        const manageKey = key.replace(/\.view$/, '.manage');
+        st.rights.delete(manageKey);
+        const m = container.querySelector(`input[data-right="${manageKey}"]`);
+        if (m) m.checked = false;
+      }
     };
   });
 
-  async function loadActiveTab() {
-    const actionArea = document.getElementById('access-actions-container');
-    const tableArea = document.getElementById('access-table-content');
-    if (!actionArea || !tableArea) return;
+  $('#btn-cancel').onclick = goBack;
 
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Fetching ${activeTab} data...</p>`;
-
-    if (activeTab === 'roles') {
-      actionArea.innerHTML = `
-        <button class="btn btn-teal-primary" id="btn-add-role">
-          <i data-lucide="shield-plus" style="width:16px; height:16px; margin-right:6px;"></i> Create System Role
-        </button>
-      `;
-      document.getElementById('btn-add-role').onclick = () => openRoleModal();
-      await renderRolesTable(tableArea);
-    } else {
-      actionArea.innerHTML = `
-        <button class="btn btn-teal-primary" id="btn-invite-staff">
-          <i data-lucide="user-plus" style="width:16px; height:16px; margin-right:6px;"></i> Assign Staff Role
-        </button>
-      `;
-      document.getElementById('btn-invite-staff').onclick = () => openStaffAssignmentModal();
-      await renderStaffTable(tableArea);
-    }
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // =========================================================================
-  // 1. System Roles & Permissions Matrix
-  // =========================================================================
-  async function renderRolesTable(target) {
-    let query = supabase
-      .from('user_roles')
-      .select('*')
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: roles, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'access-table-content',
-      columns: [
-        { label: 'Role Title', key: 'role_name', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Role Code', key: 'role_key', render: (k) => `<code>${k}</code>` },
-        { label: 'Description', key: 'description', render: (d) => d || '-' },
-        { 
-          label: 'Granted Modules', 
-          key: 'permissions', 
-          render: (perms) => {
-            const list = Array.isArray(perms) ? perms : [];
-            return list.length 
-              ? list.map((p) => `<span class="badge" style="margin-right:4px;">${p}</span>`).join('')
-              : '<span class="badge">Full Access</span>';
-          } 
-        },
-      ],
-      data: roles || [],
-      onAction: (action, id) => {
-        const item = roles.find((r) => r.id === id);
-        if (action === 'edit' && item) openRoleModal(item);
-        else if (action === 'delete' && item) confirmDeleteRole(item);
-      },
-    });
-  }
-
-  // =========================================================================
-  // 2. Staff Access Assignments Table
-  // =========================================================================
-  async function renderStaffTable(target) {
-    let query = supabase
-      .from('user_shop_roles')
-      .select('*, profiles(full_name, email), user_roles(role_name)')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: staffList, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'access-table-content',
-      columns: [
-        { label: 'Staff Name', key: 'profiles', render: (p) => `<strong>${p?.full_name || 'Staff Member'}</strong>` },
-        { label: 'Email Address', key: 'profiles', render: (p) => p?.email || '-' },
-        { label: 'Assigned Role', key: 'user_roles', render: (r) => `<span class="badge badge-teal">${r?.role_name || 'Cashier'}</span>` },
-        { label: 'Access Status', key: 'is_active', render: (act) => act !== false ? '<span class="badge badge-teal">ENABLED</span>' : '<span class="badge text-danger">SUSPENDED</span>' },
-      ],
-      data: staffList || [],
-      onAction: (action, id) => {
-        const item = staffList.find((s) => s.id === id);
-        if (item) toggleStaffStatus(item);
-      },
-    });
-
-    target.querySelectorAll('button[data-row-id]').forEach((btn) => {
-      const item = staffList.find((s) => s.id === btn.dataset.rowId);
-      if (item) {
-        btn.textContent = item.is_active !== false ? 'Suspend' : 'Activate';
-        if (item.is_active !== false) btn.classList.add('text-danger');
+  const del = $('#btn-delete-role');
+  if (del) {
+    del.onclick = async () => {
+      if (employeeCount > 0) {
+        Toast.error(`${employeeCount} employee(s) still have this role. Move them to another role first.`);
+        return;
       }
-    });
+      if (!window.confirm(`Delete the role "${role.name}"?`)) return;
+      const { error } = await supabase.from('access_roles').update({ deleted_at: new Date().toISOString() }).eq('id', role.id);
+      if (error) { Toast.error(error.message); return; }
+      Toast.success('Role deleted.');
+      window.location.hash = '#access-rights';
+    };
   }
 
-  // =========================================================================
-  // Modals
-  // =========================================================================
-  function openRoleModal(role = null) {
-    const isEdit = !!role;
-    const moduleOptions = [
-      'pos_register',
-      'inventory_management',
-      'sales_reports',
-      'customer_directory',
-      'suppliers_purchases',
-      'loyalty_rewards',
-      'settings_system'
-    ];
+  $('#role-form').onsubmit = async (e) => {
+    e.preventDefault();
+    if (readOnly) return;
 
-    const currentPerms = Array.isArray(role?.permissions) ? role.permissions : [];
-    const checkboxesHtml = moduleOptions.map((mod) => `
-      <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.85rem;">
-        <input type="checkbox" name="permissions" value="${mod}" ${currentPerms.includes(mod) ? 'checked' : ''} />
-        ${mod.replace('_', ' ').toUpperCase()}
-      </label>
-    `).join('');
+    const name = $('#role-name').value.trim();
+    if (!name) { Toast.error('Enter a name for the role.'); $('#role-name').focus(); return; }
+    if (!st.pos && !st.back) { Toast.error('Turn on POS, Back office or both.'); return; }
 
-    Modal.open({
-      title: isEdit ? `Edit Role: ${role.role_name}` : 'Create User Role',
-      content: `
-        <form id="form-role-save" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Role Name</label>
-            <input type="text" name="role_name" required value="${role?.role_name || ''}" placeholder="e.g. Store Manager" />
-          </div>
+    // keep only the rights that belong to the access that is switched on
+    const rights = [...st.rights].filter((k) =>
+      (st.back && BACKOFFICE_RIGHT_KEYS.includes(k)) || (st.pos && POS_RIGHT_KEYS.includes(k)));
 
-          <div class="form-group">
-            <label>Role Key (Identifier)</label>
-            <input type="text" name="role_key" required value="${role?.role_key || ''}" placeholder="e.g. store_manager" />
-          </div>
+    // Security level: people who manage employees work at manager level, everyone else at cashier level
+    const baseRole = st.back && rights.includes('employees.manage') ? 'manager' : 'cashier';
+    const payload = {
+      name,
+      role_key: slugify(name),
+      base_role: baseRole,
+      pos_access: st.pos,
+      backoffice_access: st.back,
+      rights,
+    };
 
-          <div class="form-group">
-            <label>Description</label>
-            <input type="text" name="description" value="${role?.description || ''}" placeholder="Handles inventory and cashier oversight" />
-          </div>
+    const saveBtn = $('#btn-save');
+    saveBtn.disabled = true;
+    const { error } = isEdit
+      ? await supabase.from('access_roles').update(payload).eq('id', role.id)
+      : await supabase.from('access_roles').insert([{ ...payload, organization_id: globalState.profile?.organization_id }]);
+    saveBtn.disabled = false;
 
-          <div class="form-group">
-            <label style="font-weight:600; margin-bottom:8px; display:block;">Module Permissions</label>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; background:var(--bg-surface); padding:12px; border-radius:6px; border:1px solid var(--border-subtle);">
-              ${checkboxesHtml}
-            </div>
-          </div>
-
-          <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Update Role' : 'Save Role'}</button>
-        </form>
-      `,
-      onSubmit: async (fd) => {
-        const selectedPerms = Array.from(document.querySelectorAll('input[name="permissions"]:checked')).map((c) => c.value);
-
-        const payload = {
-          shop_id: globalState.activeShopId,
-          role_name: fd.role_name,
-          role_key: fd.role_key.toLowerCase().trim(),
-          description: fd.description || null,
-          permissions: selectedPerms,
-          updated_at: new Date().toISOString(),
-        };
-
-        const { error } = isEdit
-          ? await supabase.from('user_roles').update(payload).eq('id', role.id)
-          : await supabase.from('user_roles').insert([{ ...payload, created_at: new Date().toISOString() }]);
-
-        if (error) Toast.error(error.message);
-        else {
-          Toast.success('Role permissions updated.');
-          await loadActiveTab();
-        }
-      },
-    });
-  }
-
-  async function openStaffAssignmentModal() {
-    const [{ data: profiles }, { data: roles }] = await Promise.all([
-      supabase.from('profiles').select('id, full_name, email').order('full_name'),
-      supabase.from('user_roles').select('id, role_name').eq('shop_id', globalState.activeShopId || NIL_UUID).is('deleted_at', null).order('role_name'),
-    ]);
-
-    if (!profiles || !profiles.length) {
-      Toast.error('No staff profiles registered in the system.');
+    if (error) {
+      Toast.error(error.code === '23505' ? 'A role with this name already exists.' : error.message);
       return;
     }
-    if (!roles || !roles.length) {
-      Toast.error('Please create at least one system role first.');
-      return;
-    }
-
-    const profileOpts = profiles.map((p) => `<option value="${p.id}">${p.full_name || p.email}</option>`).join('');
-    const roleOpts = roles.map((r) => `<option value="${r.id}">${r.role_name}</option>`).join('');
-
-    Modal.open({
-      title: 'Assign Staff System Role',
-      content: `
-        <form id="form-staff-role-assign" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Select Staff Member Profile</label>
-            <select name="user_id" required>${profileOpts}</select>
-          </div>
-
-          <div class="form-group">
-            <label>Assign System Role</label>
-            <select name="role_id" required>${roleOpts}</select>
-          </div>
-
-          <button type="submit" class="btn btn-teal-primary btn-block">Confirm Role Assignment</button>
-        </form>
-      `,
-      onSubmit: async (fd) => {
-        const payload = {
-          shop_id: globalState.activeShopId,
-          user_id: fd.user_id,
-          role_id: fd.role_id,
-          is_active: true,
-          created_at: new Date().toISOString(),
-        };
-
-        const { error } = await supabase.from('user_shop_roles').upsert([payload], { onConflict: 'user_id,shop_id' });
-
-        if (error) Toast.error(error.message);
-        else {
-          Toast.success('Staff role assigned.');
-          await loadActiveTab();
-        }
-      },
-    });
-  }
-
-  async function confirmDeleteRole(role) {
-    if (!confirm(`Are you sure you want to delete role "${role.role_name}"?`)) return;
-
-    const { error } = await supabase
-      .from('user_roles')
-      .update({ deleted_at: new Date().toISOString() })
-      .eq('id', role.id);
-
-    if (error) Toast.error(error.message);
-    else {
-      Toast.success(`Role "${role.role_name}" removed.`);
-      await loadActiveTab();
-    }
-  }
-
-  async function toggleStaffStatus(item) {
-    const nextState = !(item.is_active !== false);
-    const { error } = await supabase
-      .from('user_shop_roles')
-      .update({ is_active: nextState })
-      .eq('id', item.id);
-
-    if (error) Toast.error(error.message);
-    else {
-      Toast.success('Staff access status updated.');
-      await loadActiveTab();
-    }
-  }
-
-  await loadActiveTab();
-
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
+    Toast.success(isEdit ? 'Role saved.' : 'Role created.');
+    goBack();
   };
+
+  return () => {};
 }
