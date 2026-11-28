@@ -244,7 +244,7 @@ async function mountList(container) {
     tableEl.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading employees...</p>';
 
     // the database already limits this to the shops the person works in
-    const q = supabase.from('profiles').select('*, shops(name)').order('full_name');
+    const q = supabase.from('profiles').select('*, shops!shop_id(name)').order('full_name');
 
     const [staffRes, rolesRes, pinRes, esRes, shopsRes] = await Promise.all([
       q, loadRoles(), supabase.rpc('staff_pin_status'),
