@@ -2,10 +2,10 @@ import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { Toast } from '../components/Toast.js';
-import { scoped } from '../tenant.js';
 import { hasRight, isAdmin } from '../components/permissions.js';
 import { fetchAccessRoles } from '../components/rights.js';
 import { pinBoxesHtml, bindPinBoxes, isWeakPin, PIN_HELP, ensureOwnPin } from '../components/PinInput.js';
+import { shopSelectHtml, bindShopSelect } from '../components/ShopSelect.js';
 
 // ---------------------------------------------------------------------------
 // Employees
@@ -17,6 +17,9 @@ import { pinBoxesHtml, bindPinBoxes, isWeakPin, PIN_HELP, ensureOwnPin } from '.
 
 const esc = (v) =>
   String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// Employees created without an email get a private placeholder address (the login system needs one)
+const isPlaceholderEmail = (e) => /@noemail\.quicksell\.invalid$/i.test(String(e || ''));
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -168,6 +171,7 @@ async function mountList(container) {
   let rows = [];
   let roles = [];
   let pinSet = null; // null = unknown (migration not applied)
+  let shopNames = new Map(); // employee id -> names of the shops they work in
   let search = '';
   let page = 1;
   let perPage = 10;
@@ -239,10 +243,20 @@ async function mountList(container) {
   async function load() {
     tableEl.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading employees...</p>';
 
-    let q = supabase.from('profiles').select('*, shops(name)').order('full_name');
-    if (!isAdmin()) q = scoped(q); // administrators see the whole company, everyone else their own shop
+    // the database already limits this to the shops the person works in
+    const q = supabase.from('profiles').select('*, shops(name)').order('full_name');
 
-    const [staffRes, rolesRes, pinRes] = await Promise.all([q, loadRoles(), supabase.rpc('staff_pin_status')]);
+    const [staffRes, rolesRes, pinRes, esRes, shopsRes] = await Promise.all([
+      q, loadRoles(), supabase.rpc('staff_pin_status'),
+      supabase.from('employee_shops').select('user_id, shop_id'),
+      supabase.from('shops').select('id, name'),
+    ]);
+    const shopName = new Map((shopsRes.data || []).map((s) => [s.id, s.name]));
+    shopNames = new Map();
+    (esRes.data || []).forEach((r) => {
+      if (!shopNames.has(r.user_id)) shopNames.set(r.user_id, []);
+      if (shopName.get(r.shop_id)) shopNames.get(r.user_id).push(shopName.get(r.shop_id));
+    });
 
     if (staffRes.error) {
       tableEl.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${esc(staffRes.error.message)}</p>`;
@@ -287,13 +301,16 @@ async function mountList(container) {
         case 'name':
           return `<strong>${esc(m.full_name || 'Unnamed')}</strong>${isSelf ? ' <span class="badge badge-teal" style="margin-left:6px;">YOU</span>' : ''}`;
         case 'email':
-          return esc(m.email || '-');
+          return esc(isPlaceholderEmail(m.email) ? '-' : m.email || '-');
         case 'phone':
           return esc(m.phone || '-');
         case 'role':
           return esc(role?.name || TIER_LABEL[m.role] || m.role || '-');
-        case 'shop':
-          return esc(m.shops?.name || 'All shops');
+        case 'shop': {
+          if (m.all_shops || (!m.shop_id && !(shopNames.get(m.id) || []).length)) return 'All shops';
+          const names = shopNames.get(m.id) || (m.shops?.name ? [m.shops.name] : []);
+          return esc(names.length ? names.join(', ') : m.shops?.name || '-');
+        }
         case 'pin': {
           if (role && role.pos_access === false) return '<span style="color:var(--text-subtle);">Not used</span>';
           if (pinSet === null) return '<span style="color:var(--text-subtle);">-</span>';
@@ -392,14 +409,15 @@ async function mountForm(container, editId) {
 
   container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
 
-  const [rolesRes, shopsRes, memberRes, pinRes] = await Promise.all([
+  const [rolesRes, shopsRes, memberRes, pinRes, esRes] = await Promise.all([
     loadRoles(),
     supabase.from('shops').select('id, name').order('name'),
     isEdit ? supabase.from('profiles').select('*').eq('id', editId).maybeSingle() : Promise.resolve(null),
     isEdit ? supabase.rpc('staff_pin_status') : Promise.resolve(null),
+    isEdit ? supabase.from('employee_shops').select('shop_id').eq('user_id', editId) : Promise.resolve(null),
   ]);
 
-  const { roles, legacy } = rolesRes;
+  let { roles, legacy } = rolesRes;
   const shops = shopsRes.data || [];
   const member = memberRes?.data || null;
 
@@ -416,18 +434,27 @@ async function mountForm(container, editId) {
   const canCreateRole = hasRight('roles.manage') && !legacy;
 
   // Managers may only hand out cashier-level roles
-  const assignable = actorIsAdmin ? roles : roles.filter((r) => r.base_role === 'cashier');
-  const currentRole = isEdit ? roleForMember(member, roles) : null;
-  if (currentRole && !assignable.find((r) => r.id === currentRole.id)) assignable.unshift(currentRole);
-
-  const st = {
-    roleId: currentRole?.id || '',
-    shopId: isEdit ? member.shop_id || '' : globalState.activeShopId || '',
+  const getAssignable = () => {
+    const list = actorIsAdmin ? roles.slice() : roles.filter((r) => r.base_role === 'cashier');
+    const cur = isEdit ? roleForMember(member, roles) : null;
+    if (cur && !list.find((r) => r.id === cur.id)) list.unshift(cur);
+    return list;
   };
+  const currentRole = isEdit ? roleForMember(member, roles) : null;
+
+  // Where the employee works now
+  const memberShopIds = isEdit
+    ? [...new Set([...(esRes?.data || []).map((r) => r.shop_id), ...(member.shop_id ? [member.shop_id] : [])])]
+    : [];
+  const initialShops = isEdit
+    ? { all: !!member.all_shops || (!member.shop_id && !memberShopIds.length), ids: memberShopIds }
+    : { all: false, ids: globalState.activeShopId ? [globalState.activeShopId] : [] };
+
+  const st = { roleId: currentRole?.id || '' };
   const roleById = (id) => roles.find((r) => r.id === id) || null;
 
   // A manager adds people to his own shop only
-  const shopLocked = isSelf || !actorIsAdmin;
+  const shopsLocked = isSelf || !actorIsAdmin;
 
   container.innerHTML = `
     <form id="employee-form" class="form-page" novalidate>
@@ -435,12 +462,12 @@ async function mountForm(container, editId) {
         <h3>${isEdit ? 'Edit employee' : 'Create employee'}</h3>
 
         <div class="form-group">
-          <label>Name</label>
+          <label>Name <span class="req">*</span></label>
           <input type="text" id="emp-name" maxlength="120" value="${esc(member?.full_name || '')}" placeholder="e.g. Jane Wanjiku" autocomplete="off" />
         </div>
 
         <div class="form-group">
-          <label>User role</label>
+          <label>User role <span class="req">*</span></label>
           <div class="select-search" id="role-picker">
             <button type="button" class="select-search-btn" id="role-btn" ${isSelf ? 'disabled' : ''}>
               <i data-lucide="users-round"></i>
@@ -456,19 +483,22 @@ async function mountForm(container, editId) {
         </div>
 
         <div class="form-group hidden" id="pin-block">
-          <label>POS login PIN</label>
+          <label>POS login PIN <span class="req">*</span></label>
           ${pinBoxesHtml('emp-pin')}
+          <div style="margin-top:8px;">
+            <button type="button" class="btn btn-outline btn-sm" id="btn-suggest-pin"><i data-lucide="wand-sparkles"></i> Suggest a PIN</button>
+          </div>
           <p class="hint" id="pin-hint"></p>
         </div>
 
         <div class="form-group">
-          <label>Email</label>
-          <input type="email" id="emp-email" value="${esc(member?.email || '')}" placeholder="name@store.com" autocomplete="off" ${isEdit ? 'readonly style="background:var(--bg-canvas);"' : ''} />
-          ${isEdit ? '<p class="hint">The sign-in email cannot be changed.</p>' : ''}
+          <label>Email <span class="req hidden" id="email-req">*</span><span class="opt" id="email-opt"> (optional)</span></label>
+          <input type="email" id="emp-email" value="${esc(isPlaceholderEmail(member?.email) ? '' : member?.email || '')}" placeholder="name@store.com" autocomplete="off" ${isEdit ? 'readonly style="background:var(--bg-canvas);"' : ''} />
+          <p class="hint" id="email-hint">${isEdit ? 'The sign-in email cannot be changed.' : ''}</p>
         </div>
 
         <div class="form-group">
-          <label>Phone</label>
+          <label>Phone <span class="req hidden" id="phone-req">*</span><span class="opt" id="phone-opt"> (optional)</span></label>
           <input type="tel" id="emp-phone" value="${esc(member?.phone || '')}" placeholder="+254 7..." autocomplete="off" />
         </div>
 
@@ -483,9 +513,9 @@ async function mountForm(container, editId) {
       <div class="form-card">
         <h3>Shop information</h3>
         <div class="form-group">
-          <label>Shop</label>
-          <select id="emp-shop" ${shopLocked ? 'disabled' : ''}></select>
-          <p class="hint hidden" id="shop-hint">Administrators can work in all shops.</p>
+          <label>Shops <span class="req">*</span></label>
+          ${shopSelectHtml('emp-shops')}
+          <p class="hint">${actorIsAdmin ? 'Choose one shop, several shops, or all shops. The employee can sign in to the POS of each of them.' : 'You can add employees to your own shop.'}</p>
         </div>
         <div class="form-group">
           <label>Sales commission (%)</label>
@@ -515,6 +545,33 @@ async function mountForm(container, editId) {
 
   const $ = (sel) => container.querySelector(sel);
   const pin = bindPinBoxes(container, 'emp-pin');
+  let pinTouched = false;
+  pin.onUserInput(() => { pinTouched = true; });
+
+  const shopPicker = bindShopSelect(container, 'emp-shops', {
+    shops,
+    value: initialShops,
+    allowAll: actorIsAdmin,
+    locked: shopsLocked,
+    onChange: () => { if (!isEdit && !pinTouched) suggestPin(); },
+  });
+
+  // ---- PIN suggestion: a free PIN for the chosen shops; the person can type another one ----
+  let suggesting = false;
+  async function suggestPin() {
+    if (suggesting) return;
+    suggesting = true;
+    const sel = shopPicker.getValue();
+    const { data, error } = await supabase.rpc('suggest_staff_pin', { p_shop_ids: sel.ids, p_all: sel.all || sel.ids.length === 0 });
+    suggesting = false;
+    if (error) {
+      Toast.error(error.message || 'Could not suggest a PIN.');
+      return;
+    }
+    pin.setValue(data);
+    pinTouched = false;
+  }
+  $('#btn-suggest-pin').onclick = () => suggestPin();
 
   // ---- role picker ---------------------------------------------------------
   const picker = $('#role-picker');
@@ -531,7 +588,7 @@ async function mountForm(container, editId) {
 
   function renderRoleList(filter = '') {
     const f = filter.trim().toLowerCase();
-    const items = assignable.filter((r) => r.name.toLowerCase().includes(f));
+    const items = getAssignable().filter((r) => r.name.toLowerCase().includes(f));
     listEl.innerHTML =
       (canCreateRole
         ? '<button type="button" class="select-search-option create-link" data-create-role><span>Create user role</span><i data-lucide="plus"></i></button>'
@@ -554,17 +611,24 @@ async function mountForm(container, editId) {
     const createLink = listEl.querySelector('[data-create-role]');
     if (createLink) {
       createLink.onclick = () => {
-        window.location.hash = `#access-rights?new=1&back=${encodeURIComponent('employees?new=1')}`;
+        window.location.hash = `#access-rights?new=1&back=${encodeURIComponent(isEdit ? `employees?edit=${editId}` : 'employees?new=1')}`;
       };
     }
   }
 
-  function openPanel() {
+  async function openPanel() {
     panel.classList.remove('hidden');
     picker.classList.add('open');
     searchInput.value = '';
     renderRoleList();
     searchInput.focus();
+    // pick up roles created a moment ago (in another tab, or just now)
+    const fresh = await loadRoles();
+    if (fresh.roles.length) {
+      roles = fresh.roles;
+      legacy = fresh.legacy;
+      if (!panel.classList.contains('hidden')) renderRoleList(searchInput.value);
+    }
   }
   function closePanel() {
     panel.classList.add('hidden');
@@ -581,42 +645,44 @@ async function mountForm(container, editId) {
   document.addEventListener('click', outsideClick);
 
   // ---- what the chosen role shows ------------------------------------------
-  function renderShopOptions() {
-    const role = roleById(st.roleId);
-    const allShops = actorIsAdmin && role?.base_role === 'admin';
-    const select = $('#emp-shop');
-    select.innerHTML =
-      (allShops
-        ? '<option value="">All shops</option>'
-        : '<option value="" disabled>Select a shop</option>') +
-      shops.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
-    if (!allShops && st.shopId === '' && shops.length === 1) st.shopId = shops[0].id;
-    if (!allShops && !shops.find((s) => s.id === st.shopId)) st.shopId = '';
-    select.value = st.shopId;
-    $('#shop-hint').classList.toggle('hidden', !allShops);
-  }
-
   function applyRole() {
     const role = roleById(st.roleId);
-    $('#pin-block').classList.toggle('hidden', !(role && role.pos_access));
+    const wantsPin = !!(role && role.pos_access);
+    $('#pin-block').classList.toggle('hidden', !wantsPin);
     const pw = $('#pw-block');
     if (pw) pw.classList.toggle('hidden', !(role && role.backoffice_access));
+
+    // Email and phone are a must only for administrators (email also for roles that use the back office)
+    const emailRequired = !!role && (role.base_role === 'admin' || role.backoffice_access);
+    const phoneRequired = !!role && role.base_role === 'admin';
+    $('#email-req').classList.toggle('hidden', !emailRequired);
+    $('#email-opt').classList.toggle('hidden', emailRequired);
+    $('#phone-req').classList.toggle('hidden', !phoneRequired);
+    $('#phone-opt').classList.toggle('hidden', phoneRequired);
+    if (!isEdit) {
+      $('#email-hint').textContent = emailRequired
+        ? 'This role signs in to the back office with email and password.'
+        : 'Not needed for POS-only employees: they sign in with their PIN.';
+    }
 
     const hint = $('#pin-hint');
     if (isEdit) {
       hint.textContent =
         hasPin === false
-          ? 'This employee has no PIN yet. Enter one so they can sign in to the POS.'
+          ? 'This employee has no PIN yet. Enter one (or suggest one) so they can sign in to the POS.'
           : hasPin === true
             ? 'A PIN is set. Leave empty to keep it, or enter 4 new digits to change it.'
             : 'Enter 4 new digits to change the PIN, or leave empty to keep it.';
     } else {
-      hint.textContent = 'Four digits the employee types on the POS lock screen. Easy PINs like 1234 or 0000 are refused.';
+      hint.textContent = 'Suggested so that nobody on the same POS shares a PIN. You can type a different one.';
     }
-    renderShopOptions();
-  }
 
-  $('#emp-shop').onchange = (e) => { st.shopId = e.target.value; };
+    // administrators are company-wide by default
+    if (!isEdit && role?.base_role === 'admin' && actorIsAdmin && shopPicker.getValue().ids.length === 0) {
+      shopPicker.setValue({ all: true, ids: [] }, true);
+    }
+    if (!isEdit && wantsPin && !pinTouched && pin.value === '') suggestPin();
+  }
 
   updateRoleLabel();
   applyRole();
@@ -640,7 +706,7 @@ async function mountForm(container, editId) {
     const commission = parseFloat($('#emp-commission').value) || 0;
     const pinValue = pin ? pin.value : '';
     const password = isEdit ? '' : ($('#emp-password')?.value || '');
-    const shopId = $('#emp-shop').value || st.shopId || '';
+    const sel = shopPicker.getValue();
 
     const problem = (msg, field) => {
       Toast.error(msg);
@@ -650,12 +716,18 @@ async function mountForm(container, editId) {
 
     if (!fullName) return problem('Enter the employee name.', $('#emp-name'));
     if (!role) return problem('Choose a user role.');
-    if (!isEdit && !EMAIL_RE.test(email)) return problem('Enter a valid email address.', $('#emp-email'));
+
+    const isAdminRole = role.base_role === 'admin';
+    if (!isEdit) {
+      if ((isAdminRole || role.backoffice_access) && !EMAIL_RE.test(email)) return problem('Enter a valid email address for this role.', $('#emp-email'));
+      if (email && !EMAIL_RE.test(email)) return problem('Enter a valid email address.', $('#emp-email'));
+    }
+    if (isAdminRole && !phone) return problem('Phone number is required for administrators.', $('#emp-phone'));
 
     if (role.pos_access) {
       if (!isEdit && pinValue.length !== 4) {
         pin?.setInvalid(true);
-        return problem('Enter a 4-digit POS PIN. Every employee who can use the POS needs one.');
+        return problem('Enter a 4-digit POS PIN, or press "Suggest a PIN".');
       }
       if (pinValue && pinValue.length !== 4) {
         pin?.setInvalid(true);
@@ -668,10 +740,11 @@ async function mountForm(container, editId) {
     }
     pin?.setInvalid(false);
 
-    if (role.base_role !== 'admin' && !shopId) return problem('Choose a shop for this employee.');
+    if (!isAdminRole && !sel.all && sel.ids.length === 0) return problem('Choose at least one shop for this employee.');
     if (password && (password.length < 8 || password.length > 72)) return problem('The password must be 8 to 72 characters.', $('#emp-password'));
 
     const roleFields = role.legacy ? { role: role.base_role } : { role_id: role.id };
+    const shopFields = { shop_ids: sel.ids, all_shops: sel.all };
     const saveBtn = $('#btn-save');
     saveBtn.disabled = true;
 
@@ -685,8 +758,7 @@ async function mountForm(container, editId) {
           pos_pin: role.pos_access && pinValue ? pinValue : null,
         };
         if (!isSelf) {
-          Object.assign(body, roleFields, {
-            shop_id: shopId || null,
+          Object.assign(body, roleFields, shopFields, {
             commission_rate: commission,
             is_active: $('#emp-active') ? $('#emp-active').checked : true,
           });
@@ -703,13 +775,13 @@ async function mountForm(container, editId) {
           body: {
             action: 'create',
             full_name: fullName,
-            email,
+            email: email || null,
             phone: phone || null,
-            shop_id: shopId || null,
             commission_rate: commission,
             is_active: true,
             pos_pin: role.pos_access ? pinValue : null,
             password: password || null,
+            ...shopFields,
             ...roleFields,
           },
         });
@@ -736,5 +808,8 @@ async function mountForm(container, editId) {
     });
   }
 
-  return () => document.removeEventListener('click', outsideClick);
+  return () => {
+    document.removeEventListener('click', outsideClick);
+    shopPicker.destroy();
+  };
 }

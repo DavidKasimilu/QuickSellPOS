@@ -1,350 +1,292 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
-import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight, isAdmin } from '../components/permissions.js';
+import { shopSelectHtml, bindShopSelect } from '../components/ShopSelect.js';
 import { scoped } from '../tenant.js';
 
-export async function mount(container) {
+// ---------------------------------------------------------------------------
+// Service staff commissions
+//   #staff-commissions              saved calculations (or the empty-state card)
+//   #staff-commissions?new=1        calculate sales commission
+//   #staff-commissions?view=<id>    a saved calculation
+// Receipt(s) total = what the service staff sold in the period (staff_commission_logs).
+// ---------------------------------------------------------------------------
+
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (n) => Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+const today = () => new Date().toISOString().split('T')[0];
+
+function setTitle(text) {
+  const el = document.getElementById('current-view-title');
+  if (el) el.textContent = text;
+}
+
+export async function mount(container, _tab, query) {
+  if (query?.get('new') === '1') return mountForm(container);
+  if (query?.get('view')) return mountView(container, query.get('view'));
+  return mountList(container);
+}
+
+// ===========================================================================
+async function mountList(container) {
+  setTitle('Service staff commissions');
+  const canManage = hasRight('employees.manage');
   const currency = globalState.preferences?.currency || 'KES';
-  let activeTab = 'payouts'; // 'payouts' | 'rules' | 'logs'
-  let unsubs = [];
+  container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
+
+  const { data, error } = await scoped(supabase.from('sales_commission_runs').select('*').order('created_at', { ascending: false }));
+  if (error) {
+    container.innerHTML = `<div class="form-card"><p style="color:var(--color-danger);">${esc(error.message)}</p><p style="color:var(--text-muted); font-size:0.85rem;">Run the 20261129 migration in Supabase first.</p></div>`;
+    return;
+  }
+  const runs = data || [];
+
+  if (!runs.length) {
+    container.innerHTML = `
+      <div class="chart-box" style="padding:0;">
+        <div class="empty-state">
+          <div class="empty-icon"><i data-lucide="list"></i></div>
+          <h4>Sales commission</h4>
+          <p>Calculate sales commission for the sales done by service staff.</p>
+          ${canManage ? '<button class="btn btn-teal-primary" id="btn-calc">Calculate sales commission</button>' : ''}
+        </div>
+      </div>`;
+  } else {
+    container.innerHTML = `
+      <div class="chart-box" style="padding:0;">
+        <div class="page-toolbar">
+          <div>${canManage ? '<button class="btn btn-teal-primary" id="btn-calc">Calculate sales commission</button>' : ''}</div>
+          <div class="toolbar-icons"><button type="button" class="toolbar-icon-btn" id="btn-refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button></div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="data-table">
+            <thead><tr><th>Name</th><th>Period</th><th>Shops</th><th>Commission total</th></tr></thead>
+            <tbody>
+              ${runs.map((r) => `
+                <tr class="row-clickable" data-id="${r.id}">
+                  <td><strong>${esc(r.name)}</strong></td>
+                  <td>${esc(r.start_date)} to ${esc(r.end_date)}</td>
+                  <td>${r.all_shops ? 'All shops' : `${(r.shop_ids || []).length || 1} shop(s)`}</td>
+                  <td><strong style="color:var(--teal-600);">${money(r.total_value)} ${esc(currency)}</strong></td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+    container.querySelectorAll('tr[data-id]').forEach((tr) => {
+      tr.onclick = () => { window.location.hash = `#staff-commissions?view=${tr.dataset.id}`; };
+    });
+    container.querySelector('#btn-refresh').onclick = () => mountList(container);
+  }
+  if (window.lucide) window.lucide.createIcons({ root: container });
+  const calc = container.querySelector('#btn-calc');
+  if (calc) calc.onclick = () => { window.location.hash = '#staff-commissions?new=1'; };
+}
+
+// ===========================================================================
+async function mountView(container, id) {
+  setTitle('Service staff commissions');
+  const currency = globalState.preferences?.currency || 'KES';
+  const [runRes, linesRes] = await Promise.all([
+    supabase.from('sales_commission_runs').select('*').eq('id', id).maybeSingle(),
+    supabase.from('sales_commission_lines').select('*, store_staff(full_name)').eq('run_id', id),
+  ]);
+  const run = runRes.data;
+  if (!run) {
+    container.innerHTML = '<div class="form-card form-page"><h3>Not found</h3><button class="btn btn-outline" onclick="window.location.hash=\'#staff-commissions\'">Back</button></div>';
+    return;
+  }
+  const lines = linesRes.data || [];
+  container.innerHTML = `
+    <div class="form-card" style="max-width:900px;">
+      <h3>${esc(run.name)}</h3>
+      <p class="hint" style="margin-top:-8px; margin-bottom:14px;">${esc(run.start_date)} to ${esc(run.end_date)} &middot; Receipt(s) total &middot; Percentage</p>
+      <table class="line-table">
+        <thead><tr><th>Employee</th><th>Receipt(s) total</th><th>Commission rate</th><th>Commission value</th></tr></thead>
+        <tbody>
+          ${lines.map((l) => `<tr><td>${esc(l.store_staff?.full_name || '-')}</td><td>${money(l.receipts_total)} ${esc(currency)}</td><td>${Number(l.rate)}%</td><td><strong>${money(l.commission_value)} ${esc(currency)}</strong></td></tr>`).join('')}
+          <tr><td colspan="3" style="text-align:right;"><strong>Total</strong></td><td><strong>${money(run.total_value)} ${esc(currency)}</strong></td></tr>
+        </tbody>
+      </table>
+      <div class="form-footer" style="margin-top:18px;"><button class="btn btn-outline" id="btn-back">Back</button></div>
+    </div>`;
+  container.querySelector('#btn-back').onclick = () => { window.location.hash = '#staff-commissions'; };
+}
+
+// ===========================================================================
+async function mountForm(container) {
+  setTitle('Service staff commissions');
+  if (!hasRight('employees.manage')) {
+    container.innerHTML = '<div class="form-card form-page"><h3>No access</h3></div>';
+    return;
+  }
+  const currency = globalState.preferences?.currency || 'KES';
+  container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
+
+  const [shopsRes, staffRes, typesRes] = await Promise.all([
+    supabase.from('shops').select('id, name').order('name'),
+    supabase.from('store_staff').select('id, full_name, shop_id, staff_type').is('deleted_at', null).eq('is_active', true).order('full_name'),
+    supabase.from('service_staff_types').select('name').order('name'),
+  ]);
+  const shops = shopsRes.data || [];
+  const allStaff = staffRes.data || [];
+  const typeNames = [...new Set((typesRes.data || []).map((t) => t.name))];
+  const lines = []; // { staff, receipts, rate }
 
   container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Staff Commissions & Incentive Management</h3>
+    <form id="comm-form" style="max-width:900px;" novalidate>
+      <div class="form-card">
+        <div class="form-grid-2">
+          <div class="form-group"><label>Sales commission name <span class="req">*</span></label><input type="text" id="sc-name" maxlength="80" autocomplete="off" /></div>
+          <div class="form-group"><label>Shops</label>${shopSelectHtml('sc-shops')}</div>
+          <div class="form-group"><label>Start date</label><input type="date" id="sc-start" value="${today()}" /></div>
+          <div class="form-group"><label>End date</label><input type="date" id="sc-end" value="${today()}" /></div>
+          <div class="form-group"><label>Commission method</label>
+            <select id="sc-method"><option value="receipts_total">Receipt(s) total</option></select></div>
+          <div class="form-group"><label>Sales commission type</label>
+            <input type="text" value="Percentage" disabled /></div>
+        </div>
       </div>
-      <div id="commission-actions-container"></div>
-    </div>
 
-    <!-- Submenu Navigation Tabs -->
-    <div style="display:flex; gap:8px; border-bottom:1px solid var(--border-subtle); margin-bottom:20px; overflow-x:auto;">
-      <button class="date-chip active" data-comm-tab="payouts">Staff Commission Balances</button>
-      <button class="date-chip" data-comm-tab="rules">Commission Rate Rules</button>
-      <button class="date-chip" data-comm-tab="logs">Earned Commission Logs</button>
-    </div>
+      <div class="form-card">
+        <div class="form-group" style="max-width:260px;">
+          <label>Employee type</label>
+          <select id="sc-type"><option value="">All employee types</option>${typeNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select>
+        </div>
+        <table class="line-table">
+          <thead><tr><th style="width:34%;">Employee list</th><th>Receipt(s) total</th><th style="width:20%;">Commission rate (%)</th><th>Commission value</th><th style="width:48px;"></th></tr></thead>
+          <tbody id="sc-lines"></tbody>
+        </table>
+        <p class="hint" id="sc-empty" style="text-align:center; margin-top:16px;">No employees added. Select employees above and click Add.</p>
+      </div>
 
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="commission-table-content"></div>
-    </div>
-  `;
+      <div class="form-card">
+        <div class="form-footer">
+          <button type="button" class="btn btn-outline" id="btn-cancel">Cancel</button>
+          <button type="submit" class="btn btn-teal-primary" id="btn-save">Save</button>
+        </div>
+      </div>
+    </form>`;
+  if (window.lucide) window.lucide.createIcons({ root: container });
 
-  // Bind sub-tabs
-  container.querySelectorAll('[data-comm-tab]').forEach((btn) => {
-    btn.onclick = () => {
-      container.querySelectorAll('[data-comm-tab]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      activeTab = btn.dataset.commTab;
-      loadActiveTab();
-    };
+  const $ = (s) => container.querySelector(s);
+  const picker = bindShopSelect(container, 'sc-shops', {
+    shops,
+    value: { all: isAdmin() || shops.length > 1, ids: shops.length === 1 ? [shops[0].id] : [] },
+    allowAll: true,
+    onChange: () => { lines.length = 0; renderLines(); },
   });
 
-  async function loadActiveTab() {
-    const actionArea = document.getElementById('commission-actions-container');
-    const tableArea = document.getElementById('commission-table-content');
-    if (!actionArea || !tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Fetching ${activeTab} records...</p>`;
-
-    if (activeTab === 'payouts') {
-      actionArea.innerHTML = `
-        <button class="btn btn-teal-primary" id="btn-pay-commission">
-          <i data-lucide="banknote" style="width:16px; height:16px; margin-right:6px;"></i> Post Commission Payout
-        </button>
-      `;
-      document.getElementById('btn-pay-commission').onclick = () => openCommissionPayoutModal();
-      await renderCommissionBalancesTable(tableArea);
-    } else if (activeTab === 'rules') {
-      actionArea.innerHTML = `
-        <button class="btn btn-teal-primary" id="btn-add-comm-rule">
-          <i data-lucide="plus" style="width:16px; height:16px; margin-right:6px;"></i> Add Commission Rule
-        </button>
-      `;
-      document.getElementById('btn-add-comm-rule').onclick = () => openCommissionRuleModal();
-      await renderCommissionRulesTable(tableArea);
-    } else {
-      actionArea.innerHTML = ``;
-      await renderCommissionLogsTable(tableArea);
-    }
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // =========================================================================
-  // 1. Staff Commission Balances Table
-  // =========================================================================
-  async function renderCommissionBalancesTable(target) {
-    let query = supabase
-      .from('store_staff')
-      .select('id, full_name, job_title, department, commission_balance')
-      .is('deleted_at', null)
-      .order('commission_balance', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: staff, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'commission-table-content',
-      columns: [
-        { label: 'Staff Member Name', key: 'full_name', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Designation', key: 'job_title', render: (jt) => jt || 'Sales Rep' },
-        { label: 'Department', key: 'department', render: (d) => `<span class="badge">${d || 'Sales'}</span>` },
-        { 
-          label: 'Unpaid Commission Balance', 
-          key: 'commission_balance', 
-          render: (bal) => {
-            const val = Number(bal || 0);
-            return `<strong style="color:${val > 0 ? 'var(--teal-600)' : 'var(--text-muted)'}; font-size:1rem;">
-              ${val.toLocaleString()} ${currency}
-            </strong>`;
-          } 
-        },
-      ],
-      data: staff || [],
-      onAction: (action, id) => {
-        const item = staff.find((s) => s.id === id);
-        if (item) openCommissionPayoutModal(item);
-      },
-    });
-  }
-
-  // =========================================================================
-  // 2. Commission Rate Rules Table
-  // =========================================================================
-  async function renderCommissionRulesTable(target) {
-    let query = supabase
-      .from('commission_rules')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: rules, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'commission-table-content',
-      columns: [
-        { label: 'Rule Title', key: 'rule_name', render: (val) => `<strong>${val}</strong>` },
-        { 
-          label: 'Commission Rate', 
-          key: 'rate_type', 
-          render: (type, row) => {
-            const val = Number(row.rate_value || 0);
-            return type === 'percentage' 
-              ? `<span class="badge badge-teal">${val}% of Sale Total</span>`
-              : `<span class="badge badge-teal">${val.toLocaleString()} ${currency} Fixed Per Sale</span>`;
-          } 
-        },
-        { label: 'Target Category / Scope', key: 'scope', render: (s) => s || 'All Sales' },
-        { label: 'Status', key: 'is_active', render: (act) => act !== false ? '<span class="badge badge-teal">ACTIVE</span>' : '<span class="badge">INACTIVE</span>' },
-      ],
-      data: rules || [],
-      onAction: (action, id) => {
-        const item = rules.find((r) => r.id === id);
-        if (action === 'edit' && item) openCommissionRuleModal(item);
-        else if (action === 'delete' && item) deleteCommissionRule(item.id);
-      },
-    });
-  }
-
-  // =========================================================================
-  // 3. Earned Commission Logs Table
-  // =========================================================================
-  async function renderCommissionLogsTable(target) {
-    let query = supabase
-      .from('staff_commission_logs')
-      .select('*, store_staff(full_name), orders(receipt_no), profiles(full_name)')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: logs, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'commission-table-content',
-      columns: [
-        { label: 'Staff Member', key: 'store_staff', render: (s) => `<strong>${s?.full_name || 'Staff'}</strong>` },
-        { label: 'Order #', key: 'orders', render: (o) => o?.receipt_no ? `<code>${o.receipt_no}</code>` : '-' },
-        { label: 'Sale Value', key: 'sale_amount', render: (v) => `${Number(v || 0).toLocaleString()} ${currency}` },
-        { label: 'Earned Commission', key: 'commission_amount', render: (v) => `<strong style="color:var(--teal-600);">${Number(v || 0).toLocaleString()} ${currency}</strong>` },
-        { label: 'Log Date', key: 'created_at', render: (d) => new Date(d).toLocaleString() },
-      ],
-      data: logs || [],
-    });
-  }
-
-  // =========================================================================
-  // Modals
-  // =========================================================================
-  async function openCommissionPayoutModal(targetStaff = null) {
-    let staffList = [];
-    if (!targetStaff) {
-      let query = supabase.from('store_staff').select('id, full_name, commission_balance').gt('commission_balance', 0).is('deleted_at', null).order('full_name');
-      query = scoped(query);
-      const { data } = await query;
-      staffList = data || [];
-      if (!staffList.length) {
-        Toast.error('No staff members found with accrued commission balances.');
-        return;
-      }
-    }
-
-    const staffOpts = targetStaff
-      ? `<option value="${targetStaff.id}">${targetStaff.full_name} (Accrued: ${Number(targetStaff.commission_balance || 0).toLocaleString()} ${currency})</option>`
-      : staffList.map((s) => `<option value="${s.id}">${s.full_name} (Accrued: ${Number(s.commission_balance || 0).toLocaleString()} ${currency})</option>`).join('');
-
-    const initialAmount = targetStaff ? (targetStaff.commission_balance || 0) : (staffList[0]?.commission_balance || 0);
-
-    Modal.open({
-      title: 'Post Staff Commission Payout',
-      content: `
-        <form id="form-commission-payout" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Select Personnel</label>
-            <select name="staff_id" required>${staffOpts}</select>
-          </div>
-
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>Payout Amount (${currency})</label>
-              <input type="number" step="0.01" min="1" name="payout_amount" value="${initialAmount}" required />
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Payment Channel</label>
-              <select name="payment_method">
-                <option value="mpesa">M-PESA / Mobile Money</option>
-                <option value="bank_transfer">Bank Transfer</option>
-                <option value="cash">Cash</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Reference Code / Notes</label>
-            <input type="text" name="reference_no" placeholder="e.g. M-PESA Ref / Monthly Payout" />
-          </div>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:8px;">Confirm & Deduct Commission Balance</button>
-        </form>
-      `,
-      onSubmit: async (fd) => {
-        const payAmount = parseFloat(fd.payout_amount) || 0;
-        const nowIso = new Date().toISOString();
-
-        // 1. Log payout record
-        const { error: logErr } = await supabase.from('staff_commission_payouts').insert([{
-          shop_id: globalState.activeShopId,
-          staff_id: fd.staff_id,
-          amount: payAmount,
-          payment_method: fd.payment_method,
-          reference_no: fd.reference_no || null,
-          processed_by: globalState.user?.id,
-          created_at: nowIso,
-        }]);
-
-        if (logErr) {
-          Toast.error(logErr.message);
-          return;
-        }
-
-        // 2. Reduce staff member's accrued balance
-        const { data: st } = await supabase.from('store_staff').select('commission_balance').eq('id', fd.staff_id).single();
-        if (st) {
-          const currentBal = parseFloat(st.commission_balance) || 0;
-          await supabase.from('store_staff').update({ commission_balance: Math.max(0, currentBal - payAmount) }).eq('id', fd.staff_id);
-        }
-
-        Toast.success('Commission payout recorded successfully.');
-        await loadActiveTab();
-      },
-    });
-  }
-
-  function openCommissionRuleModal(rule = null) {
-    const isEdit = !!rule;
-    Modal.open({
-      title: isEdit ? `Edit Rule: ${rule.rule_name}` : 'Create Commission Rule',
-      content: `
-        <form id="form-comm-rule-save" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Rule Program Name</label>
-            <input type="text" name="rule_name" required value="${rule?.rule_name || ''}" placeholder="Standard Sales Representative Rate" />
-          </div>
-
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>Calculation Method</label>
-              <select name="rate_type" required>
-                <option value="percentage" ${rule?.rate_type === 'percentage' ? 'selected' : ''}>Percentage of Sale (%)</option>
-                <option value="fixed" ${rule?.rate_type === 'fixed' ? 'selected' : ''}>Fixed Amount Per Order (${currency})</option>
-              </select>
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Rate Value</label>
-              <input type="number" step="0.01" min="0.01" name="rate_value" required value="${rule?.rate_value || ''}" placeholder="e.g. 5" />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-              <input type="checkbox" name="is_active" ${rule?.is_active !== false ? 'checked' : ''} />
-              Enable Active Commission Incentive
-            </label>
-          </div>
-
-          <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Update Rule' : 'Save Rule'}</button>
-        </form>
-      `,
-      onSubmit: async (fd) => {
-        const payload = {
-          shop_id: globalState.activeShopId,
-          rule_name: fd.rule_name,
-          rate_type: fd.rate_type,
-          rate_value: parseFloat(fd.rate_value) || 0,
-          is_active: fd.is_active === 'on',
-          updated_at: new Date().toISOString(),
-        };
-
-        const { error } = isEdit
-          ? await supabase.from('commission_rules').update(payload).eq('id', rule.id)
-          : await supabase.from('commission_rules').insert([{ ...payload, created_at: new Date().toISOString() }]);
-
-        if (error) Toast.error(error.message);
-        else {
-          Toast.success('Commission rule saved.');
-          await loadActiveTab();
-        }
-      },
-    });
-  }
-
-  async function deleteCommissionRule(ruleId) {
-    if (!confirm('Are you sure you want to delete this commission rule?')) return;
-    const { error } = await supabase.from('commission_rules').delete().eq('id', ruleId);
-    if (error) Toast.error(error.message);
-    else {
-      Toast.success('Commission rule removed.');
-      await loadActiveTab();
-    }
-  }
-
-  await loadActiveTab();
-
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
+  const eligibleStaff = () => {
+    const sel = picker.getValue();
+    const type = $('#sc-type').value;
+    return allStaff.filter((s) =>
+      (sel.all || sel.ids.includes(s.shop_id)) &&
+      (!type || s.staff_type === type) &&
+      !lines.find((l) => l.staff.id === s.id));
   };
+
+  function shopFilterIds() {
+    const sel = picker.getValue();
+    return sel.all ? shops.map((s) => s.id) : sel.ids;
+  }
+
+  async function receiptsFor(staffId) {
+    const start = $('#sc-start').value;
+    const end = $('#sc-end').value;
+    if (!start || !end) return 0;
+    const { data } = await supabase.from('staff_commission_logs')
+      .select('sale_amount')
+      .eq('staff_id', staffId)
+      .in('shop_id', shopFilterIds())
+      .gte('created_at', `${start}T00:00:00`)
+      .lte('created_at', `${end}T23:59:59.999`);
+    return (data || []).reduce((sum, r) => sum + Number(r.sale_amount || 0), 0);
+  }
+
+  function renderLines() {
+    const rows = lines.map((l, i) => `
+      <tr>
+        <td>${esc(l.staff.full_name)}</td>
+        <td>${money(l.receipts)} ${esc(currency)}</td>
+        <td><input type="number" min="0" max="100" step="0.1" value="${l.rate}" data-rate="${i}" /></td>
+        <td><strong>${money(l.receipts * l.rate / 100)} ${esc(currency)}</strong></td>
+        <td><button type="button" class="toolbar-icon-btn" data-remove="${i}" title="Remove"><i data-lucide="x"></i></button></td>
+      </tr>`).join('');
+    const options = eligibleStaff();
+    const addRow = `
+      <tr>
+        <td><select id="sc-pick"><option value="">Select employees</option>${options.map((s) => `<option value="${s.id}">${esc(s.full_name)}</option>`).join('')}</select></td>
+        <td>-</td>
+        <td><input type="number" min="0" max="100" step="0.1" id="sc-new-rate" placeholder="0" /></td>
+        <td>-</td>
+        <td><button type="button" class="icon-add-btn" id="sc-add" title="Add"><i data-lucide="plus"></i></button></td>
+      </tr>`;
+    $('#sc-lines').innerHTML = addRow + rows;
+    $('#sc-empty').classList.toggle('hidden', lines.length > 0);
+    if (window.lucide) window.lucide.createIcons({ root: container });
+
+    $('#sc-add').onclick = async () => {
+      const id = $('#sc-pick').value;
+      const rate = parseFloat($('#sc-new-rate').value);
+      if (!id) return Toast.error('Select an employee first.');
+      if (!(rate >= 0 && rate <= 100)) return Toast.error('Enter a commission rate between 0 and 100.');
+      const staff = allStaff.find((s) => s.id === id);
+      lines.push({ staff, receipts: await receiptsFor(id), rate });
+      renderLines();
+    };
+    container.querySelectorAll('[data-rate]').forEach((inp) => {
+      inp.onchange = () => { lines[inp.dataset.rate].rate = Math.min(100, Math.max(0, parseFloat(inp.value) || 0)); renderLines(); };
+    });
+    container.querySelectorAll('[data-remove]').forEach((b) => {
+      b.onclick = () => { lines.splice(Number(b.dataset.remove), 1); renderLines(); };
+    });
+  }
+  renderLines();
+
+  $('#sc-type').onchange = () => renderLines();
+  const recalc = async () => {
+    for (const l of lines) l.receipts = await receiptsFor(l.staff.id);
+    renderLines();
+  };
+  $('#sc-start').onchange = recalc;
+  $('#sc-end').onchange = recalc;
+
+  $('#btn-cancel').onclick = () => { window.location.hash = '#staff-commissions'; };
+
+  $('#comm-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('#sc-name').value.trim();
+    const start = $('#sc-start').value;
+    const end = $('#sc-end').value;
+    if (!name) return Toast.error('Enter a name for this commission.');
+    if (!start || !end || end < start) return Toast.error('Check the start and end dates.');
+    if (!lines.length) return Toast.error('Add at least one employee.');
+
+    const sel = picker.getValue();
+    const total = lines.reduce((sum, l) => sum + l.receipts * l.rate / 100, 0);
+    const saveBtn = $('#btn-save');
+    saveBtn.disabled = true;
+
+    const { data: run, error } = await supabase.from('sales_commission_runs').insert([{
+      shop_id: globalState.activeShopId, name, shop_ids: sel.ids, all_shops: sel.all,
+      start_date: start, end_date: end, method: 'receipts_total', rate_type: 'percentage',
+      total_value: Math.round(total * 100) / 100, created_by: globalState.user?.id,
+    }]).select('id').single();
+    if (error) { saveBtn.disabled = false; return Toast.error(error.message); }
+
+    const { error: lineErr } = await supabase.from('sales_commission_lines').insert(lines.map((l) => ({
+      run_id: run.id, shop_id: globalState.activeShopId, staff_id: l.staff.id,
+      receipts_total: l.receipts, rate: l.rate, commission_value: Math.round(l.receipts * l.rate) / 100,
+    })));
+    saveBtn.disabled = false;
+    if (lineErr) return Toast.error(lineErr.message);
+
+    Toast.success('Sales commission saved.');
+    window.location.hash = '#staff-commissions';
+  };
+
+  return () => picker.destroy();
 }

@@ -1,208 +1,259 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
-import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { scoped } from '../tenant.js';
 
-export async function mount(container) {
-  let unsubs = [];
+// ---------------------------------------------------------------------------
+// Service staff: people who are NOT POS users (waiters, hairdressers, salespersons ...)
+// They can be added to receipts, which feeds the Service staff commissions.
+//   #other-staff             list (or the empty-state card)
+//   #other-staff?new=1       create
+//   #other-staff?edit=<id>   edit
+// ---------------------------------------------------------------------------
+
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function setTitle(text) {
+  const el = document.getElementById('current-view-title');
+  if (el) el.textContent = text;
+}
+
+export async function mount(container, _tab, query) {
+  const editId = query?.get('edit') || null;
+  if (query?.get('new') === '1' || editId) return mountForm(container, editId);
+  return mountList(container);
+}
+
+// ===========================================================================
+async function mountList(container) {
+  setTitle('Service staff');
+  const canManage = hasRight('employees.manage');
+  container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
+
+  const { data, error } = await scoped(
+    supabase.from('store_staff').select('*').is('deleted_at', null).order('full_name')
+  );
+  if (error) {
+    container.innerHTML = `<div class="form-card"><p style="color:var(--color-danger);">${esc(error.message)}</p></div>`;
+    return;
+  }
+  const rows = data || [];
+
+  if (!rows.length) {
+    container.innerHTML = `
+      <div class="chart-box form-page" style="padding:0;">
+        <div class="empty-state">
+          <div class="empty-icon"><i data-lucide="users-round"></i></div>
+          <h4>Service staff</h4>
+          <p>The POS system defines 'Service Staff' as non-POS users (e.g., waiters, hairdressers, salespersons) engaged in business activities. Assigning them to receipts aids in commission report generation.</p>
+          ${canManage ? '<button class="btn btn-teal-primary" id="btn-new-staff">Create service staff</button>' : ''}
+        </div>
+      </div>`;
+    if (window.lucide) window.lucide.createIcons({ root: container });
+    const b = container.querySelector('#btn-new-staff');
+    if (b) b.onclick = () => { window.location.hash = '#other-staff?new=1'; };
+    return;
+  }
+
+  let search = '';
+  container.innerHTML = `
+    <div class="chart-box" style="padding:0;">
+      <div class="page-toolbar">
+        <div>${canManage ? '<button class="btn btn-teal-primary" id="btn-new-staff">Create service staff</button>' : ''}</div>
+        <div class="toolbar-icons">
+          <input type="search" class="toolbar-search hidden" id="staff-search" placeholder="Search service staff" />
+          <button type="button" class="toolbar-icon-btn" id="staff-search-toggle" title="Search"><i data-lucide="search"></i></button>
+          <button type="button" class="toolbar-icon-btn" id="staff-refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
+        </div>
+      </div>
+      <div id="staff-table" style="overflow-x:auto;"></div>
+    </div>`;
+  if (window.lucide) window.lucide.createIcons({ root: container });
+
+  const tableEl = container.querySelector('#staff-table');
+  const searchEl = container.querySelector('#staff-search');
+
+  function render() {
+    const items = rows.filter((r) => !search || [r.full_name, r.phone, r.staff_type, r.staff_no].some((v) => String(v ?? '').toLowerCase().includes(search)));
+    tableEl.innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Staff ID</th><th>Name</th><th>Contact number</th><th>Type</th><th>Status</th></tr></thead>
+        <tbody>
+          ${items.map((r) => `
+            <tr class="${canManage ? 'row-clickable' : ''}" data-id="${r.id}">
+              <td>${esc(r.staff_no ?? '-')}</td>
+              <td><strong>${esc(r.full_name)}</strong></td>
+              <td>${esc(r.phone || '-')}</td>
+              <td>${esc(r.staff_type || 'N/A')}</td>
+              <td>${r.is_active !== false ? '<span class="badge badge-teal">Active</span>' : '<span class="badge">Inactive</span>'}</td>
+            </tr>`).join('') || '<tr><td colspan="5" style="text-align:center; color:var(--text-subtle); padding:32px;">No service staff found.</td></tr>'}
+        </tbody>
+      </table>`;
+    if (canManage) {
+      tableEl.querySelectorAll('tr[data-id]').forEach((tr) => {
+        tr.onclick = () => { window.location.hash = `#other-staff?edit=${tr.dataset.id}`; };
+      });
+    }
+  }
+  render();
+
+  const nb = container.querySelector('#btn-new-staff');
+  if (nb) nb.onclick = () => { window.location.hash = '#other-staff?new=1'; };
+  container.querySelector('#staff-refresh').onclick = () => mountList(container);
+  container.querySelector('#staff-search-toggle').onclick = () => {
+    searchEl.classList.toggle('hidden');
+    if (!searchEl.classList.contains('hidden')) searchEl.focus();
+    else { search = ''; searchEl.value = ''; render(); }
+  };
+  searchEl.oninput = () => { search = searchEl.value.trim().toLowerCase(); render(); };
+}
+
+// ===========================================================================
+async function mountForm(container, editId) {
+  const isEdit = !!editId;
+  setTitle(isEdit ? 'Edit service staff' : 'Create service staff');
+
+  if (!hasRight('employees.manage')) {
+    container.innerHTML = '<div class="form-card form-page"><h3>No access</h3><p style="color:var(--text-muted); font-size:0.875rem;">Your role does not include the right to manage staff.</p></div>';
+    return;
+  }
+  container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading...</p>';
+
+  const [typesRes, itemRes, maxRes] = await Promise.all([
+    scoped(supabase.from('service_staff_types').select('id, name').order('name')),
+    isEdit ? supabase.from('store_staff').select('*').eq('id', editId).maybeSingle() : Promise.resolve(null),
+    scoped(supabase.from('store_staff').select('staff_no').order('staff_no', { ascending: false, nullsFirst: false }).limit(1)),
+  ]);
+  let types = typesRes.data || [];
+  const item = itemRes?.data || null;
+  if (isEdit && !item) {
+    container.innerHTML = '<div class="form-card form-page"><h3>Not found</h3><button class="btn btn-outline" onclick="window.location.hash=\'#other-staff\'">Back</button></div>';
+    return;
+  }
+  const nextNo = Math.max(999, Number(maxRes.data?.[0]?.staff_no || 999)) + 1;
+
+  const st = { type: item?.staff_type || '' };
 
   container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Staff Directory & Personnel</h3>
-        <span class="badge badge-teal" id="staff-count-badge">0 personnel</span>
-      </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-add-staff-member">
-          <i data-lucide="user-plus" style="width:16px; height:16px; margin-right:6px;"></i> Register Personnel
-        </button>
-      </div>
-    </div>
-
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="staff-table-content"></div>
-    </div>
-  `;
-
-  document.getElementById('btn-add-staff-member').onclick = () => openStaffModal();
-
-  async function loadStaffDirectory() {
-    const tableArea = document.getElementById('staff-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading staff directory...</p>`;
-
-    let query = supabase
-      .from('store_staff')
-      .select('*')
-      .is('deleted_at', null)
-      .order('full_name', { ascending: true });
-
-    query = scoped(query);
-
-    const { data: staffMembers, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('staff-count-badge');
-    if (countBadge) countBadge.textContent = `${staffMembers?.length || 0} personnel`;
-
-    renderDataTable({
-      targetId: 'staff-table-content',
-      columns: [
-        { label: 'Full Name', key: 'full_name', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Job Role / Designation', key: 'job_title', render: (jt) => jt || 'General Staff' },
-        { label: 'Department', key: 'department', render: (dept) => dept ? `<span class="badge">${dept}</span>` : '-' },
-        { label: 'Phone Number', key: 'phone', render: (p) => p || '-' },
-        { label: 'Email', key: 'email', render: (e) => e || '-' },
-        { 
-          label: 'Status', 
-          key: 'is_active', 
-          render: (act) => act !== false 
-            ? '<span class="badge badge-teal">ACTIVE</span>' 
-            : '<span class="badge text-danger">INACTIVE</span>' 
-        },
-      ],
-      data: staffMembers || [],
-      onAction: (action, id) => {
-        const item = staffMembers.find((s) => s.id === id);
-        if (action === 'edit' && item) {
-          openStaffModal(item);
-        } else if (action === 'delete' && item) {
-          confirmSoftDeleteStaff(item);
-        }
-      },
-    });
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Create / Edit Staff Modal
-  function openStaffModal(staff = null) {
-    const isEdit = !!staff;
-
-    Modal.open({
-      title: isEdit ? `Edit Personnel: ${staff.full_name}` : 'Register New Staff Member',
-      content: `
-        <div style="max-height: calc(85vh - 120px); overflow-y: auto; padding-right: 4px;">
-          <form id="form-staff-save" style="display:flex; flex-direction:column; gap:12px;">
-            <div class="form-group">
-              <label>Full Name</label>
-              <input type="text" name="full_name" required value="${staff?.full_name || ''}" placeholder="e.g. Jane Doe" />
-            </div>
-
-            <div class="form-row" style="display:flex; gap:12px;">
-              <div class="form-group" style="flex:1;">
-                <label>Job Designation / Role</label>
-                <input type="text" name="job_title" value="${staff?.job_title || ''}" placeholder="e.g. Sales Associate / Inventory Specialist" />
-              </div>
-              <div class="form-group" style="flex:1;">
-                <label>Department</label>
-                <select name="department">
-                  <option value="Sales" ${staff?.department === 'Sales' ? 'selected' : ''}>Sales & Checkout</option>
-                  <option value="Inventory" ${staff?.department === 'Inventory' ? 'selected' : ''}>Inventory & Warehouse</option>
-                  <option value="Management" ${staff?.department === 'Management' ? 'selected' : ''}>Management</option>
-                  <option value="Accounts" ${staff?.department === 'Accounts' ? 'selected' : ''}>Accounts & Finance</option>
-                  <option value="General" ${!staff?.department || staff?.department === 'General' ? 'selected' : ''}>General Staff</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-row" style="display:flex; gap:12px;">
-              <div class="form-group" style="flex:1;">
-                <label>Phone Contact</label>
-                <input type="text" name="phone" value="${staff?.phone || ''}" placeholder="+254 7..." />
-              </div>
-              <div class="form-group" style="flex:1;">
-                <label>Email Address</label>
-                <input type="email" name="email" value="${staff?.email || ''}" placeholder="staff@store.com" />
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                <input type="checkbox" name="is_active" ${staff?.is_active !== false ? 'checked' : ''} />
-                Active employee status
-              </label>
-            </div>
-
-            <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:8px;">
-              ${isEdit ? 'Update Personnel' : 'Save Staff Member'}
-            </button>
-          </form>
+    <form id="staff-form" class="form-page" novalidate>
+      <div class="form-card">
+        <h3>${isEdit ? 'Edit service staff' : 'Create service staff'}</h3>
+        <div class="form-group">
+          <label>Name <span class="req">*</span></label>
+          <input type="text" id="ss-name" maxlength="120" value="${esc(item?.full_name || '')}" autocomplete="off" />
         </div>
-      `,
+        <div class="form-group">
+          <label>Contact number</label>
+          <input type="tel" id="ss-phone" value="${esc(item?.phone || '')}" placeholder="+254 7..." autocomplete="off" />
+        </div>
+        <div class="form-group">
+          <label>Type</label>
+          <div class="select-search" id="type-picker">
+            <button type="button" class="select-search-btn" id="type-btn"><i data-lucide="users-round"></i><span class="label" id="type-label"></span><i data-lucide="chevron-down"></i></button>
+            <div class="select-search-panel hidden" id="type-panel"><div class="select-search-list" id="type-list"></div></div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Staff ID</label>
+          <input type="text" id="ss-no" inputmode="numeric" value="${esc(item?.staff_no ?? nextNo)}" />
+        </div>
+        ${isEdit ? `
+        <div class="access-toggle-row" style="padding-bottom:0;">
+          <div><strong style="font-size:0.9375rem;">Active</strong><span>Inactive staff cannot be added to new receipts.</span></div>
+          <label class="switch"><input type="checkbox" id="ss-active" ${item.is_active !== false ? 'checked' : ''} /><span class="switch-slider"></span></label>
+        </div>` : ''}
+      </div>
+      <div class="form-card">
+        <div class="form-footer">
+          ${isEdit ? '<div class="footer-left"><button type="button" class="btn btn-outline text-danger" id="btn-del">Delete</button></div>' : ''}
+          <button type="button" class="btn btn-outline" id="btn-cancel">Cancel</button>
+          <button type="submit" class="btn btn-teal-primary" id="btn-save" ${isEdit ? '' : 'disabled'}>Save</button>
+        </div>
+      </div>
+    </form>`;
+  if (window.lucide) window.lucide.createIcons({ root: container });
+
+  const $ = (s) => container.querySelector(s);
+  const nameEl = $('#ss-name');
+  const saveBtn = $('#btn-save');
+  nameEl.oninput = () => { saveBtn.disabled = !nameEl.value.trim(); };
+
+  // ---- type picker ----
+  const panel = $('#type-panel');
+  const list = $('#type-list');
+  function renderTypes() {
+    $('#type-label').textContent = st.type || 'N/A';
+    list.innerHTML =
+      `<button type="button" class="select-search-option ${!st.type ? 'selected' : ''}" data-type=""><span>N/A</span></button>` +
+      types.map((t) => `<button type="button" class="select-search-option ${st.type === t.name ? 'selected' : ''}" data-type="${esc(t.name)}"><span>${esc(t.name)}</span></button>`).join('') +
+      '<button type="button" class="select-search-option create-link" data-new-type><span>Create new type</span></button>';
+    list.querySelectorAll('[data-type]').forEach((b) => {
+      b.onclick = () => { st.type = b.dataset.type; panel.classList.add('hidden'); renderTypes(); };
+    });
+    list.querySelector('[data-new-type]').onclick = () => { panel.classList.add('hidden'); openNewType(); };
+  }
+  $('#type-btn').onclick = (e) => { e.stopPropagation(); panel.classList.toggle('hidden'); };
+  panel.onclick = (e) => e.stopPropagation();
+  const outside = () => panel.classList.add('hidden');
+  document.addEventListener('click', outside);
+  renderTypes();
+
+  function openNewType() {
+    Modal.open({
+      title: 'Create new type',
+      content: `<form id="form-new-type"><div class="form-group"><label>Type name</label><input type="text" name="name" required maxlength="60" placeholder="e.g. Waiter" /></div>
+        <button type="submit" class="btn btn-teal-primary btn-block">Create type</button></form>`,
       onSubmit: async (fd) => {
-        const payload = {
-          shop_id: globalState.activeShopId,
-          full_name: fd.full_name,
-          job_title: fd.job_title || null,
-          department: fd.department || 'General',
-          phone: fd.phone || null,
-          email: fd.email || null,
-          is_active: fd.is_active === 'on',
-          updated_at: new Date().toISOString(),
-        };
-
-        if (isEdit) {
-          const { error } = await supabase
-            .from('store_staff')
-            .update(payload)
-            .eq('id', staff.id);
-
-          if (error) {
-            Toast.error(error.message);
-            return;
-          }
-        } else {
-          payload.created_at = new Date().toISOString();
-          const { error } = await supabase
-            .from('store_staff')
-            .insert([payload]);
-
-          if (error) {
-            Toast.error(error.message);
-            return;
-          }
-        }
-
-        Toast.success(isEdit ? 'Staff record updated successfully.' : 'New staff member saved.');
-        await loadStaffDirectory();
+        const name = String(fd.name || '').trim();
+        if (!name) return false;
+        const { data, error } = await supabase.from('service_staff_types')
+          .insert([{ shop_id: globalState.activeShopId, name }]).select('id, name').single();
+        if (error) { Toast.error(error.code === '23505' ? 'That type already exists.' : error.message); return false; }
+        types = [...types, data].sort((a, b) => a.name.localeCompare(b.name));
+        st.type = data.name;
+        renderTypes();
       },
     });
   }
 
-  // Soft Delete Staff Member
-  async function confirmSoftDeleteStaff(staff) {
-    if (!confirm(`Are you sure you want to delete staff member "${staff.full_name}"?`)) return;
+  $('#btn-cancel').onclick = () => { window.location.hash = '#other-staff'; };
 
-    const user = (await supabase.auth.getUser())?.data?.user;
-
-    const { error } = await supabase
-      .from('store_staff')
-      .update({
-        is_active: false,
-        deleted_at: new Date().toISOString(),
-        deleted_by: user?.id || null,
-      })
-      .eq('id', staff.id);
-
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success(`Staff member "${staff.full_name}" removed.`);
-      await loadStaffDirectory();
-    }
+  const del = $('#btn-del');
+  if (del) {
+    del.onclick = async () => {
+      if (!window.confirm(`Delete ${item.full_name}?`)) return;
+      const { error } = await supabase.from('store_staff')
+        .update({ deleted_at: new Date().toISOString(), deleted_by: globalState.user?.id }).eq('id', item.id);
+      if (error) { Toast.error(error.message); return; }
+      Toast.success('Service staff deleted.');
+      window.location.hash = '#other-staff';
+    };
   }
 
-  await loadStaffDirectory();
-
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
+  $('#staff-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = nameEl.value.trim();
+    if (!name) return;
+    const payload = {
+      full_name: name,
+      phone: $('#ss-phone').value.trim() || null,
+      staff_type: st.type || null,
+      staff_no: parseInt($('#ss-no').value, 10) || nextNo,
+      updated_at: new Date().toISOString(),
+    };
+    if (isEdit) payload.is_active = $('#ss-active').checked;
+    saveBtn.disabled = true;
+    const { error } = isEdit
+      ? await supabase.from('store_staff').update(payload).eq('id', item.id)
+      : await supabase.from('store_staff').insert([{ ...payload, shop_id: globalState.activeShopId }]);
+    saveBtn.disabled = false;
+    if (error) { Toast.error(error.message); return; }
+    Toast.success(isEdit ? 'Service staff updated.' : 'Service staff created.');
+    window.location.hash = '#other-staff';
   };
+
+  return () => document.removeEventListener('click', outside);
 }
