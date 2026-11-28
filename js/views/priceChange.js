@@ -73,7 +73,7 @@ export async function mount(container) {
   async function renderPriceAuditTable(target) {
     let query = supabase
       .from('price_change_logs')
-      .select('*, products(name, barcode), profiles(full_name)')
+      .select('*, products(name, barcode), profiles:profiles!created_by(full_name)')
       .order('created_at', { ascending: false });
 
     query = scoped(query);
