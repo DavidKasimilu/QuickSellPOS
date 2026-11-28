@@ -321,7 +321,7 @@ export async function mount(container) {
           name: fd.name,
           image_url: imageUrl,
           barcode: barcodeVal,
-          sku: fd.sku || null,
+          sku: (fd.sku || '').trim() || null,
           retail_price: parseFloat(fd.retail_price) || 0,
           cost_price: parseFloat(fd.cost_price) || 0,
           category_id: fd.category_id || null,
