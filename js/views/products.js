@@ -244,7 +244,7 @@ export async function mount(container) {
             </div>
             <div class="form-group" style="flex:1;">
               <label>SKU Identifier</label>
-              <input type="text" name="sku" value="${prod?.sku || ''}" placeholder="e.g. SKU-100" />
+              <input type="text" name="sku" value="${prod?.sku || ''}" placeholder="Auto-generated when you save" />
             </div>
           </div>
 
