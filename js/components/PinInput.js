@@ -57,6 +57,8 @@ export function bindPinBoxes(root, name) {
     get value() { return boxes.map((b) => b.value).join(''); },
     clear() { boxes.forEach((b) => { b.value = ''; }); },
     focus() { boxes[0].focus(); },
+    setValue(v) { const d = String(v || '').replace(/\D/g, '').slice(0, 4); boxes.forEach((b, i) => { b.value = d[i] || ''; }); },
+    onUserInput(fn) { boxes.forEach((b) => b.addEventListener('input', fn)); },
     setInvalid(on) { wrap.classList.toggle('invalid', !!on); },
   };
 }
