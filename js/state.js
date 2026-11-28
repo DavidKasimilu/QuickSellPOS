@@ -162,12 +162,13 @@ export const globalState = {
     // Tenant guard: never accept a shop outside the signed-in user's own scope.
     if (shop) {
       const p = this.profile;
-      const isOrgAdmin = ['admin', 'owner'].includes(this.role);
+      const isOrgAdmin = ['admin', 'owner'].includes(this.role) || !!p?.all_shops;
+      const myShops = Array.isArray(p?.shop_ids) ? p.shop_ids : [];
       if (p?.organization_id && shop.organization_id && shop.organization_id !== p.organization_id) {
         console.error('[Tenant] Blocked switch to a shop outside your organization.');
         return false;
       }
-      if (p && !isOrgAdmin && p.shop_id && shop.id !== p.shop_id) {
+      if (p && !isOrgAdmin && p.shop_id && shop.id !== p.shop_id && !myShops.includes(shop.id)) {
         console.error('[Tenant] Blocked switch: your role is limited to your assigned shop.');
         return false;
       }

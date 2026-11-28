@@ -209,17 +209,17 @@ const routes = {
     navKey: 'employees',
   },
   '#access-rights': {
-    title: 'Access Rights & Roles',
+    title: 'Roles & permissions',
     loader: () => import('./views/accessRights.js'),
     navKey: 'access-rights',
   },
   '#other-staff': {
-    title: 'Other Staff',
+    title: 'Service staff',
     loader: () => import('./views/otherStaff.js'),
     navKey: 'other-staff',
   },
   '#staff-commissions': {
-    title: 'Staff Commissions',
+    title: 'Service staff commissions',
     loader: () => import('./views/staffCommissions.js'),
     navKey: 'staff-commissions',
   },

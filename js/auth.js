@@ -161,6 +161,14 @@ export const Auth = {
       return this.rejectSession('Your account is not attached to a company yet. Contact your administrator.');
     }
 
+    // Shops this employee was given besides the main one (several shops, or all of them)
+    try {
+      const { data: shopRows } = await supabase.from('employee_shops').select('shop_id').eq('user_id', user.id);
+      profile.shop_ids = (shopRows || []).map((r) => r.shop_id);
+    } catch (e) {
+      profile.shop_ids = [];
+    }
+
     // Resolve the active shop strictly from the profile's own assignment / organization
     let shopQuery = null;
     if (profile.shop_id) {
