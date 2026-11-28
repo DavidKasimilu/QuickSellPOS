@@ -165,7 +165,7 @@ export async function mount(container) {
   async function renderPriceChangeLogsTable(target) {
     let query = supabase
       .from('price_change_logs')
-      .select('*, categories(name), profiles(full_name)')
+      .select('*, categories(name), profiles:profiles!adjusted_by(full_name)')
       .order('created_at', { ascending: false });
 
     query = scoped(query);
