@@ -1,7 +1,7 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
+import { hasRight } from '../components/permissions.js';
 import {
-  renderFeaturesPane,
   renderBillingPane,
   renderTaxesPane,
   renderSoftwareSetupPane,
@@ -19,229 +19,226 @@ import {
 import {
   renderShopsPane,
   renderPosDevicesPane,
+  renderPrintersPane,
 } from './settings/shopsAndDevices.js';
+import {
+  renderSalesOperations,
+  renderPaymentTax,
+  renderRetailSetup,
+  renderRestaurantSetup,
+  renderBusinessSettings,
+  renderKotGroups,
+  renderKotNotes,
+  renderDrawerReasons,
+  renderEmbeddedBarcodes,
+  renderSubscriptions,
+  renderPaymentMethod,
+} from './settings/settingsPanes.js';
 
-export async function mount(container, activeTabParam = null, queryParams = null) {
-  let activeSection = queryParams?.get('section') || 'features';
+// ---------------------------------------------------------------------------
+// Settings. Opens straight on Shops. Left: four groups (accordion). Right: the chosen page.
+//   #settings?section=shops | pos-devices | sales-ops | payment-tax | retail | restaurant | business | billing
+// Pages opened from a "Manage" / "Set up" button are sub-pages with a Back link.
+// ---------------------------------------------------------------------------
+
+const GROUPS = [
+  {
+    key: 'shops-devices', label: 'Shops & POS devices', icon: 'store', color: 'c1',
+    items: [
+      { key: 'shops', label: 'Shops', icon: 'store', title: 'Shops' },
+      { key: 'pos-devices', label: 'POS devices', icon: 'monitor-smartphone', title: 'POS devices' },
+    ],
+  },
+  {
+    key: 'pos-ops', label: 'POS & operations', icon: 'calculator', color: 'c2',
+    items: [
+      { key: 'sales-ops', label: 'Sales & operation settings', icon: 'shopping-cart', title: 'POS & operations' },
+      { key: 'payment-tax', label: 'Payment & tax settings', icon: 'banknote', title: 'POS & operations' },
+      { key: 'retail', label: 'Retail business setup', icon: 'shopping-basket', title: 'POS & operations' },
+      { key: 'restaurant', label: 'Restaurant & kitchen setup', icon: 'utensils', title: 'POS & operations' },
+    ],
+  },
+  {
+    key: 'business-settings', label: 'Business settings', icon: 'briefcase', color: 'c3',
+    items: [{ key: 'business', label: 'Business settings', icon: 'briefcase', title: 'Business settings' }],
+  },
+  {
+    key: 'billing-group', label: 'Billing & subscriptions', icon: 'credit-card', color: 'c4',
+    items: [{ key: 'billing', label: 'Billing & subscriptions', icon: 'credit-card', title: 'Subscriptions' }],
+  },
+];
+
+// pages opened from a button: which menu item they belong to
+const PARENT = {
+  'drawer-reasons': 'sales-ops',
+  'payment-types': 'payment-tax', taxes: 'payment-tax', 'manage-currency': 'payment-tax',
+  'embedded-barcodes': 'retail',
+  'kot-groups': 'restaurant', 'kot-notes': 'restaurant', 'order-types': 'restaurant', 'service-areas': 'restaurant',
+  'design-receipt': 'business', 'qr-receipt': 'business', 'software-setup': 'business',
+  'email-notifications': 'business', 'addon-apps': 'business',
+  'billing-plans': 'billing',
+};
+
+// links from the old Settings menu keep working
+const LEGACY = { features: 'sales-ops' };
+
+const allItems = GROUPS.flatMap((g) => g.items.map((i) => ({ ...i, group: g.key })));
+const itemOf = (key) => allItems.find((i) => i.key === key);
+
+export async function mount(container, _tab, queryParams = null) {
+  let section = queryParams?.get('section') || 'shops';
+  section = LEGACY[section] || section;
+  if (!itemOf(section) && !PARENT[section]) section = 'shops';
+
+  let preset = {};
   let settingsRow = null;
-  let sessionSubscription = null;
+  let paneCleanup = null;
+  const canManage = hasRight('settings.manage');
 
-  // Fetch store_settings row once on mount
-  if (globalState.activeShopId) {
-    const { data } = await supabase
-      .from('store_settings')
-      .select('*')
-      .eq('shop_id', globalState.activeShopId)
-      .maybeSingle();
-
+  async function loadSettingsRow() {
+    if (!globalState.activeShopId) return;
+    const { data } = await supabase.from('store_settings').select('*').eq('shop_id', globalState.activeShopId).maybeSingle();
     if (data) {
       settingsRow = data;
-      if (data.features) {
-        globalState.updateFeatures(data.features);
-      }
+      if (data.features) globalState.updateFeatures(data.features);
     }
   }
 
-  function getSystemNavItems() {
-    const f = globalState.features || {};
-    const items = [
-      { key: 'features', label: 'Features' },
-      { key: 'billing', label: 'Billing & subscriptions' },
-      { key: 'taxes', label: 'Taxes / charges' },
-      { key: 'software-setup', label: 'Software setup' },
-      { key: 'design-receipt', label: 'Design receipt' },
-      { key: 'qr-receipt', label: 'Print QR code in receipt' },
-      { key: 'payment-types', label: 'Payment types' },
-      { key: 'addon-apps', label: 'Addon apps' },
-    ];
+  const menuKey = () => PARENT[section] || section;
 
-    // Dynamically reveal extra config links when their feature toggles are ON
-    if (f.order_types) items.push({ key: 'order-types', label: 'Order types' });
-    if (f.service_areas) items.push({ key: 'service-areas', label: 'Service areas' });
-    if (f.manage_currency) items.push({ key: 'manage-currency', label: 'Manage currency' });
-    if (f.email_notifications) items.push({ key: 'email-notifications', label: 'Email notifications' });
-
-    return items;
+  function setTitle() {
+    const el = document.getElementById('current-view-title');
+    if (el) el.textContent = itemOf(menuKey())?.title || 'Settings';
   }
 
-  function renderLayout() {
-    const systemItems = getSystemNavItems();
-    const shopItems = [
-      { key: 'shops', label: 'Shops' },
-      { key: 'pos-devices', label: 'POS devices' },
-    ];
+  function go(next, nextPreset = {}) {
+    section = next;
+    preset = nextPreset;
+    history.replaceState(null, '', `#settings?section=${next}`);
+    renderNav();
+    showPane();
+    window.scrollTo({ top: 0 });
+  }
 
-    container.innerHTML = `
-      <div class="settings-split-shell">
-        <!-- LEFT NAVIGATION CARDS -->
-        <aside class="settings-nav-column">
-          <!-- Card 1: System Settings -->
-          <div class="settings-nav-card">
-            <div class="settings-nav-card-header">
-              <div class="settings-header-badge slate">
-                <i data-lucide="settings"></i>
-              </div>
-              <div>
-                <div class="settings-card-title">Settings</div>
-                <div class="settings-card-subtitle">System settings</div>
-              </div>
-            </div>
-            <div class="settings-nav-list">
-              ${systemItems
-                .map(
-                  (item) => `
-                <button type="button" class="settings-nav-item ${activeSection === item.key ? 'active' : ''}" data-setting-nav="${item.key}">
-                  ${item.label}
-                </button>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
+  const ctx = () => ({
+    canManage,
+    go,
+    shopName: globalState.activeShop?.name || globalState.activeShopName || '',
+    onShopSwitched: () => { renderNav(); showPane(); },
+  });
 
-          <!-- Card 2: Shop & POS Settings -->
-          <div class="settings-nav-card">
-            <div class="settings-nav-card-header">
-              <div class="settings-header-badge teal">
-                <i data-lucide="store"></i>
-              </div>
-              <div>
-                <div class="settings-card-title">Shops</div>
-                <div class="settings-card-subtitle">Shop & POS settings</div>
-              </div>
-            </div>
-            <div class="settings-nav-list">
-              ${shopItems
-                .map(
-                  (item) => `
-                <button type="button" class="settings-nav-item ${activeSection === item.key ? 'active' : ''}" data-setting-nav="${item.key}">
-                  ${item.label}
-                </button>
-              `
-                )
-                .join('')}
-            </div>
-          </div>
-        </aside>
+  // ---- layout --------------------------------------------------------------
+  const openGroups = new Set([itemOf(menuKey())?.group].filter(Boolean));
 
-        <!-- RIGHT DETAIL CONTENT PANEL -->
-        <section class="settings-detail-card" id="settings-detail-pane">
-          <div style="padding: 32px; color: var(--text-muted);">Loading configuration...</div>
-        </section>
-      </div>
-    `;
+  function renderNav() {
+    const nav = container.querySelector('#st-nav');
+    const active = menuKey();
+    nav.innerHTML = GROUPS.map((g) => `
+      <div class="st-group ${openGroups.has(g.key) ? 'open' : ''}" data-group="${g.key}">
+        <button type="button" class="st-group-head" data-group-toggle="${g.key}">
+          <span class="st-group-icon ${g.color}"><i data-lucide="${g.icon}"></i></span>
+          <span class="st-group-label">${g.label}</span>
+          <i data-lucide="chevron-down" class="st-chevron"></i>
+        </button>
+        <div class="st-sub">
+          ${g.items.map((i) => `
+            <button type="button" class="st-sub-item ${active === i.key ? 'active' : ''}" data-section="${i.key}">
+              <i data-lucide="${i.icon}"></i><span>${i.label}</span>
+            </button>`).join('')}
+        </div>
+      </div>`).join('');
 
-    // Bind left-menu clicks
-    container.querySelectorAll('[data-setting-nav]').forEach((btn) => {
-      btn.onclick = () => {
-        activeSection = btn.dataset.settingNav;
-        container.querySelectorAll('[data-setting-nav]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        mountDetailPane();
+    nav.querySelectorAll('[data-group-toggle]').forEach((b) => {
+      b.onclick = () => {
+        const key = b.dataset.groupToggle;
+        const group = GROUPS.find((g) => g.key === key);
+        // a group with a single page opens that page right away
+        if (group.items.length === 1) { openGroups.add(key); go(group.items[0].key); return; }
+        if (openGroups.has(key)) openGroups.delete(key); else openGroups.add(key);
+        b.closest('.st-group').classList.toggle('open');
       };
     });
-
-    if (window.lucide) {
-      window.lucide.createIcons({ root: container });
-    }
+    nav.querySelectorAll('[data-section]').forEach((b) => {
+      b.onclick = () => { openGroups.add(itemOf(b.dataset.section).group); go(b.dataset.section); };
+    });
+    if (window.lucide) window.lucide.createIcons({ root: nav });
+    setTitle();
   }
 
-  async function mountDetailPane() {
-    const pane = document.getElementById('settings-detail-pane');
-    if (!pane) return;
+  async function showPane() {
+    if (typeof paneCleanup === 'function') { paneCleanup(); paneCleanup = null; }
+    const main = container.querySelector('#st-main');
+    const parent = PARENT[section] ? itemOf(PARENT[section]) : null;
 
-    // Refresh latest settings row if needed
-    if (globalState.activeShopId) {
-      const { data } = await supabase
-        .from('store_settings')
-        .select('*')
-        .eq('shop_id', globalState.activeShopId)
-        .maybeSingle();
-      if (data) settingsRow = data;
+    main.innerHTML = `
+      ${parent ? `<button type="button" class="st-back" id="st-back"><i data-lucide="arrow-left"></i> ${parent.label}</button>` : ''}
+      <div class="st-card" id="st-pane" style="${parent ? 'margin-top:8px;' : ''}">
+        <div class="st-empty">Loading...</div>
+      </div>
+      <div id="st-extra"></div>`;
+    const back = main.querySelector('#st-back');
+    if (back) back.onclick = () => go(PARENT[section]);
+
+    const pane = main.querySelector('#st-pane');
+    const c = ctx();
+    await loadSettingsRow();
+
+    switch (section) {
+      case 'shops': paneCleanup = await renderShopsPane(pane, c); break;
+      case 'pos-devices': {
+        paneCleanup = await renderPosDevicesPane(pane, c, preset);
+        // printers stay available under the POS list
+        const extra = main.querySelector('#st-extra');
+        extra.innerHTML = '<div class="st-card" id="st-printers"></div>';
+        await renderPrintersPane(extra.querySelector('#st-printers'), c);
+        break;
+      }
+      case 'sales-ops': renderSalesOperations(pane, c); break;
+      case 'payment-tax': renderPaymentTax(pane, c); break;
+      case 'retail': renderRetailSetup(pane, c); break;
+      case 'restaurant': renderRestaurantSetup(pane, c); break;
+      case 'business': renderBusinessSettings(pane, c); break;
+      case 'billing': {
+        renderSubscriptions(pane, c, settingsRow);
+        const extra = main.querySelector('#st-extra');
+        extra.innerHTML = '<div class="st-card" id="st-pm"></div>';
+        renderPaymentMethod(extra.querySelector('#st-pm'), c);
+        break;
+      }
+      case 'billing-plans': await renderBillingPane(pane, settingsRow); break;
+      case 'drawer-reasons': await renderDrawerReasons(pane, c); break;
+      case 'embedded-barcodes': renderEmbeddedBarcodes(pane, c); break;
+      case 'kot-groups': await renderKotGroups(pane, c); break;
+      case 'kot-notes': await renderKotNotes(pane, c); break;
+      case 'payment-types': await renderPaymentTypesPane(pane); break;
+      case 'taxes': await renderTaxesPane(pane); break;
+      case 'manage-currency': await renderCurrencyPane(pane); break;
+      case 'order-types': await renderOrderTypesPane(pane); break;
+      case 'service-areas': await renderServiceAreasPane(pane); break;
+      case 'design-receipt': await renderReceiptDesignerPane(pane); break;
+      case 'qr-receipt': await renderQrReceiptPane(pane, settingsRow); break;
+      case 'software-setup': await renderSoftwareSetupPane(pane, settingsRow); break;
+      case 'email-notifications': await renderEmailNotificationsPane(pane, settingsRow); break;
+      case 'addon-apps': await renderAddonAppsPane(pane); break;
+      default: break;
     }
 
-    switch (activeSection) {
-      case 'features':
-        await renderFeaturesPane(pane, settingsRow, () => {
-          // Re-render sidebar links when conditional features toggle on/off
-          renderLayout();
-          mountDetailPane();
-        });
-        break;
-      case 'billing':
-        await renderBillingPane(pane, settingsRow);
-        break;
-      case 'taxes':
-        await renderTaxesPane(pane);
-        break;
-      case 'software-setup':
-        await renderSoftwareSetupPane(pane, settingsRow);
-        break;
-      case 'design-receipt':
-        await renderReceiptDesignerPane(pane);
-        break;
-      case 'qr-receipt':
-        await renderQrReceiptPane(pane, settingsRow);
-        break;
-      case 'payment-types':
-        await renderPaymentTypesPane(pane);
-        break;
-      case 'addon-apps':
-        await renderAddonAppsPane(pane);
-        break;
-      case 'order-types':
-        await renderOrderTypesPane(pane);
-        break;
-      case 'service-areas':
-        await renderServiceAreasPane(pane);
-        break;
-      case 'manage-currency':
-        await renderCurrencyPane(pane);
-        break;
-      case 'email-notifications':
-        await renderEmailNotificationsPane(pane, settingsRow);
-        break;
-      case 'shops':
-        await renderShopsPane(pane, () => {
-          renderLayout();
-          mountDetailPane();
-        });
-        break;
-      case 'pos-devices':
-        await renderPosDevicesPane(pane);
-        break;
-      default:
-        await renderFeaturesPane(pane, settingsRow);
-        break;
-    }
-
-    if (window.lucide) {
-      window.lucide.createIcons({ root: pane });
-    }
+    // old pages that are not row-based: view-only for people without the Settings "manage" right
+    if (!canManage && !['shops', 'pos-devices'].includes(section)) pane.classList.add('st-readonly');
+    if (window.lucide) window.lucide.createIcons({ root: main });
   }
 
-  // Subscribe to live device session changes when viewing POS devices
-  if (globalState.activeShopId) {
-    sessionSubscription = supabase
-      .channel(`device_sessions_${globalState.activeShopId}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'pos_device_sessions', filter: `shop_id=eq.${globalState.activeShopId}` },
-        () => {
-          if (activeSection === 'pos-devices') {
-            mountDetailPane();
-          }
-        }
-      )
-      .subscribe();
-  }
+  container.innerHTML = `
+    ${canManage ? '' : '<div class="notice-bar" style="max-width:1320px;"><i data-lucide="eye"></i><span>You can view settings but not change them. Ask an administrator for the "Settings: manage" right.</span></div>'}
+    <div class="st-shell">
+      <aside class="st-nav" id="st-nav"></aside>
+      <section class="st-main" id="st-main"></section>
+    </div>`;
 
-  renderLayout();
-  await mountDetailPane();
+  renderNav();
+  await showPane();
 
   return () => {
-    if (sessionSubscription && supabase) {
-      supabase.removeChannel(sessionSubscription);
-    }
+    if (typeof paneCleanup === 'function') paneCleanup();
   };
 }
