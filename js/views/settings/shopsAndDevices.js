@@ -1,331 +1,544 @@
 import { supabase } from '../../supabaseClient.js';
 import { globalState } from '../../state.js';
 import { Modal } from '../../components/Modal.js';
-import { renderDataTable } from '../../components/DataTable.js';
 import { Toast } from '../../components/Toast.js';
-import { DeviceTracker } from '../../components/DeviceTracker.js';
 import { scoped } from '../../tenant.js';
 
-// =========================================================================
-// 1. SHOPS (Store Branches)
-// =========================================================================
-export async function renderShopsPane(target, onShopSwitched) {
-  target.innerHTML = `
-    <div class="settings-pane-header" style="display:flex; justify-content:space-between; align-items:center;">
-      <div>
-        <h2>Shops</h2>
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:2px;">Manage store outlets and switch the active backoffice branch.</p>
-      </div>
-      <button class="btn btn-teal-primary btn-sm" id="btn-add-shop">
-        <i data-lucide="plus"></i> Add Shop
-      </button>
-    </div>
-    <div id="settings-shops-table"></div>
-  `;
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  async function loadShops() {
-    const { data: shops, error } = await supabase.from('shops').select('*').order('created_at');
-    if (error) {
-      document.getElementById('settings-shops-table').innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
+const PLATFORMS = { android: 'Android', ios: 'iOS', windows: 'Windows', web: 'Web' };
+
+function timeAgo(ts) {
+  if (!ts) return 'Never';
+  const min = Math.round((Date.now() - new Date(ts).getTime()) / 60000);
+  if (min < 2) return 'Online now';
+  if (min < 60) return `${min} min ago`;
+  if (min < 1440) return `${Math.round(min / 60)} h ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+// Three-dot menu: build with kebabHtml(), wire with bindKebabs(); returns a function that removes the listener
+function kebabHtml(id, items) {
+  return `
+    <div class="st-kebab-wrap">
+      <button type="button" class="st-kebab" data-kebab="${id}" title="Actions"><i data-lucide="more-vertical"></i></button>
+      <div class="st-menu hidden" data-menu="${id}">
+        ${items.map((i) => (i === '-' ? '<hr />' : `<button type="button" class="${i.danger ? 'danger' : ''}" data-act="${i.act}" data-id="${id}"><i data-lucide="${i.icon}"></i>${esc(i.label)}</button>`)).join('')}
+      </div>
+    </div>`;
+}
+
+function bindKebabs(root, onAct) {
+  const closeAll = () => root.querySelectorAll('.st-menu').forEach((m) => m.classList.add('hidden'));
+  root.querySelectorAll('[data-kebab]').forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const menu = root.querySelector(`[data-menu="${b.dataset.kebab}"]`);
+      const wasHidden = menu.classList.contains('hidden');
+      closeAll();
+      if (wasHidden) menu.classList.remove('hidden');
+    };
+  });
+  root.querySelectorAll('[data-act]').forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      closeAll();
+      onAct(b.dataset.act, b.dataset.id);
+    };
+  });
+  document.addEventListener('click', closeAll);
+  return () => document.removeEventListener('click', closeAll);
+}
+
+// =========================================================================
+// 1. SHOPS
+// =========================================================================
+export async function renderShopsPane(target, ctx) {
+  target.innerHTML = `
+    <div class="st-toolbar">
+      <div>${ctx.canManage ? '<button class="btn btn-teal-primary" id="btn-add-shop">Add shop</button>' : ''}</div>
+      <div class="st-tools">
+        <input type="search" id="shop-search" placeholder="Search" class="hidden" />
+        <button type="button" class="toolbar-icon-btn" id="shop-search-toggle" title="Search"><i data-lucide="search"></i></button>
+        <button type="button" class="toolbar-icon-btn" id="shop-refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
+      </div>
+    </div>
+    <div id="shops-table" style="overflow-x:auto;"></div>`;
+  if (window.lucide) window.lucide.createIcons({ root: target });
+
+  let shops = [];
+  let counts = {};
+  let search = '';
+  let unbind = () => {};
+
+  async function load() {
+    const holder = target.querySelector('#shops-table');
+    holder.innerHTML = '<div class="st-empty">Loading shops...</div>';
+    const [shopRes, termRes] = await Promise.all([
+      supabase.from('shops').select('*').order('created_at'),
+      supabase.from('pos_terminals').select('id, shop_id').is('deleted_at', null),
+    ]);
+    if (shopRes.error) {
+      holder.innerHTML = `<div class="st-empty" style="color:var(--color-danger);">${esc(shopRes.error.message)}</div>`;
       return;
     }
+    shops = shopRes.data || [];
+    counts = {};
+    (termRes.data || []).forEach((t) => { counts[t.shop_id] = (counts[t.shop_id] || 0) + 1; });
+    render();
+  }
 
-    renderDataTable({
-      targetId: 'settings-shops-table',
-      columns: [
-        {
-          label: 'Shop Name',
-          key: 'name',
-          render: (val, row) =>
-            `<strong>${val}</strong> ${globalState.activeShopId === row.id ? '<span class="badge badge-teal" style="margin-left:6px;">ACTIVE</span>' : ''}`,
-        },
-        { label: 'Code', key: 'branch_code', render: (c) => `<code>${c || '-'}</code>` },
-        { label: 'Country', key: 'country', render: (c) => c || 'Kenya' },
-        { label: 'Phone', key: 'phone', render: (p) => p || '-' },
-        { label: 'Currency', key: 'currency', render: (c) => c || 'KES' },
-        { label: 'Address', key: 'address', render: (a) => a || '-' },
-      ],
-      data: shops || [],
-      onAction: (action, id) => {
-        const item = shops.find((s) => s.id === id);
-        if (item) openShopModal(item, loadShops, onShopSwitched);
-      },
+  function render() {
+    unbind();
+    const holder = target.querySelector('#shops-table');
+    const items = shops.filter((s) => !search || `${s.name} ${s.address || ''} ${s.branch_code || ''}`.toLowerCase().includes(search));
+    if (!items.length) { holder.innerHTML = '<div class="st-empty">No shops found.</div>'; return; }
+
+    holder.innerHTML = `
+      <table class="st-table">
+        <thead><tr><th>Shop name</th><th>Address</th><th>No. of POS devices</th><th>Status</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${items.map((s) => {
+            const active = s.is_active !== false;
+            const isCurrent = globalState.activeShopId === s.id;
+            const menu = [
+              ...(ctx.canManage ? [{ act: 'edit', icon: 'pencil', label: 'Edit shop' }] : []),
+              ...(!isCurrent ? [{ act: 'switch', icon: 'repeat', label: 'Work in this shop' }] : []),
+              { act: 'devices', icon: 'smartphone', label: 'POS devices' },
+            ];
+            return `<tr>
+              <td><strong>${esc(s.name)}</strong>${isCurrent ? ' <span class="badge badge-teal" style="margin-left:6px;">ACTIVE</span>' : ''}
+                  ${s.branch_code ? `<span class="st-subtext">${esc(s.branch_code)}</span>` : ''}</td>
+              <td class="muted">${esc(s.address || '')}</td>
+              <td>${counts[s.id] || 0}</td>
+              <td><span class="st-status ${active ? 'on' : 'off'}">${active ? 'Active' : 'Inactive'}</span></td>
+              <td>${kebabHtml(s.id, menu)}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    if (window.lucide) window.lucide.createIcons({ root: holder });
+
+    unbind = bindKebabs(holder, (act, id) => {
+      const shop = shops.find((s) => s.id === id);
+      if (!shop) return;
+      if (act === 'edit') openShopModal(shop, load, ctx);
+      if (act === 'devices') ctx.go('pos-devices', { shop: shop.id });
+      if (act === 'switch') {
+        if (!globalState.setActiveShop(shop)) return Toast.error('You are not allowed to switch to that store.');
+        const badge = document.getElementById('badge-active-shop');
+        if (badge) badge.textContent = shop.name;
+        Toast.success(`Now working in: ${shop.name}`);
+        ctx.onShopSwitched?.();
+      }
     });
   }
 
-  target.querySelector('#btn-add-shop').onclick = () => openShopModal(null, loadShops, onShopSwitched);
-  await loadShops();
+  const add = target.querySelector('#btn-add-shop');
+  if (add) add.onclick = () => openShopModal(null, load, ctx);
+  target.querySelector('#shop-refresh').onclick = load;
+  const searchEl = target.querySelector('#shop-search');
+  target.querySelector('#shop-search-toggle').onclick = () => {
+    searchEl.classList.toggle('hidden');
+    if (!searchEl.classList.contains('hidden')) searchEl.focus();
+    else { search = ''; searchEl.value = ''; render(); }
+  };
+  searchEl.oninput = () => { search = searchEl.value.trim().toLowerCase(); render(); };
+
+  await load();
+  return () => unbind();
 }
 
-function openShopModal(shop, onSaved, onShopSwitched) {
+function openShopModal(shop, onSaved, ctx) {
   const isEdit = !!shop;
+  const opt = (name, list, cur) => list.map((v) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${v}</option>`).join('');
   Modal.open({
-    title: isEdit ? `Manage Shop: ${shop.name}` : 'Register New Shop',
+    title: isEdit ? `Edit shop: ${esc(shop.name)}` : 'Add shop',
     content: `
       <form id="form-shop-save">
-        <div class="form-group">
-          <label>Shop / Branch Name</label>
-          <input type="text" name="name" required value="${shop?.name || ''}" placeholder="e.g. QuickSell Main Outlet" />
-        </div>
-        <div class="form-group">
-          <label>Branch Code</label>
-          <input type="text" name="branch_code" required value="${shop?.branch_code || ''}" placeholder="BRN-01" />
-        </div>
+        <div class="form-group"><label>Shop name</label>
+          <input type="text" name="name" required value="${esc(shop?.name || '')}" placeholder="e.g. Main outlet" /></div>
+        <div class="form-group"><label>Branch code</label>
+          <input type="text" name="branch_code" required value="${esc(shop?.branch_code || '')}" placeholder="BRN-01" /></div>
         <div class="form-row" style="display:flex; gap:12px;">
-          <div class="form-group" style="flex:1;">
-            <label>Country</label>
-            <select name="country">
-              <option value="Kenya" ${shop?.country === 'Kenya' ? 'selected' : ''}>Kenya</option>
-              <option value="Tanzania" ${shop?.country === 'Tanzania' ? 'selected' : ''}>Tanzania</option>
-              <option value="Uganda" ${shop?.country === 'Uganda' ? 'selected' : ''}>Uganda</option>
-              <option value="Rwanda" ${shop?.country === 'Rwanda' ? 'selected' : ''}>Rwanda</option>
-              <option value="Nigeria" ${shop?.country === 'Nigeria' ? 'selected' : ''}>Nigeria</option>
-              <option value="South Africa" ${shop?.country === 'South Africa' ? 'selected' : ''}>South Africa</option>
-              <option value="Other" ${shop?.country === 'Other' ? 'selected' : ''}>Other</option>
-            </select>
-          </div>
-          <div class="form-group" style="flex:1;">
-            <label>Base Currency</label>
-            <select name="currency">
-              <option value="KES" ${shop?.currency === 'KES' ? 'selected' : ''}>KES</option>
-              <option value="TZS" ${shop?.currency === 'TZS' ? 'selected' : ''}>TZS</option>
-              <option value="UGX" ${shop?.currency === 'UGX' ? 'selected' : ''}>UGX</option>
-              <option value="RWF" ${shop?.currency === 'RWF' ? 'selected' : ''}>RWF</option>
-              <option value="NGN" ${shop?.currency === 'NGN' ? 'selected' : ''}>NGN</option>
-              <option value="ZAR" ${shop?.currency === 'ZAR' ? 'selected' : ''}>ZAR</option>
-              <option value="USD" ${shop?.currency === 'USD' ? 'selected' : ''}>USD</option>
-            </select>
-          </div>
+          <div class="form-group" style="flex:1;"><label>Country</label>
+            <select name="country">${opt('country', ['Kenya', 'Tanzania', 'Uganda', 'Rwanda', 'Nigeria', 'South Africa', 'Other'], shop?.country || 'Kenya')}</select></div>
+          <div class="form-group" style="flex:1;"><label>Currency</label>
+            <select name="currency">${opt('currency', ['KES', 'TZS', 'UGX', 'RWF', 'NGN', 'ZAR', 'USD'], shop?.currency || 'KES')}</select></div>
         </div>
-        <div class="form-group">
-          <label>Phone Contact</label>
-          <input type="text" name="phone" value="${shop?.phone || ''}" placeholder="+254 7..." />
-        </div>
-        <div class="form-group">
-          <label>Address / Location</label>
-          <input type="text" name="address" value="${shop?.address || ''}" placeholder="Township center" />
-        </div>
-        <div style="display:flex; gap:10px; margin-top:8px;">
-          <button type="submit" class="btn btn-teal-primary" style="flex:1;">${isEdit ? 'Save Changes' : 'Create Shop'}</button>
-          ${
-            isEdit && globalState.activeShopId !== shop.id
-              ? `<button type="button" id="btn-switch-this-shop" class="btn btn-outline">Switch Active</button>`
-              : ''
-          }
-        </div>
-      </form>
-    `,
+        <div class="form-group"><label>Phone</label><input type="text" name="phone" value="${esc(shop?.phone || '')}" placeholder="+254 7..." /></div>
+        <div class="form-group"><label>Address</label><input type="text" name="address" value="${esc(shop?.address || '')}" placeholder="Town, street" /></div>
+        <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Save changes' : 'Create shop'}</button>
+      </form>`,
     onSubmit: async (formData) => {
       const { error } = isEdit
         ? await supabase.from('shops').update(formData).eq('id', shop.id)
         : await supabase.from('shops').insert([formData]);
-
-      if (error) Toast.error(error.message);
-      else {
-        if (isEdit && shop.id === globalState.activeShopId) globalState.updateActiveShop(formData);
-        Toast.success(isEdit ? 'Shop updated.' : 'Store branch registered.');
-        await onSaved();
-      }
+      if (error) { Toast.error(error.message); return false; }
+      if (isEdit && shop.id === globalState.activeShopId) globalState.updateActiveShop(formData);
+      Toast.success(isEdit ? 'Shop updated.' : 'Shop added.');
+      await onSaved();
     },
   });
-
-  if (isEdit) {
-    setTimeout(() => {
-      const swBtn = document.getElementById('btn-switch-this-shop');
-      if (swBtn) {
-        swBtn.onclick = () => {
-          if (!globalState.setActiveShop(shop)) {
-            Toast.error('You are not allowed to switch to that store.');
-            return;
-          }
-          const badge = document.getElementById('badge-active-shop');
-          if (badge) badge.textContent = shop.name;
-          Toast.success(`Switched active store to: ${shop.name}`);
-          Modal.close();
-          if (typeof onShopSwitched === 'function') onShopSwitched();
-        };
-      }
-    }, 50);
-  }
 }
 
 // =========================================================================
-// 2. POS DEVICES (Terminals, Registers & Hardware Printers)
+// 2. POS DEVICES
+//    A POS is registered here and gets a POS key. The mobile app links itself with that key, and
+//    (next phase) can rename itself, which shows up here and in the activity log.
 // =========================================================================
-export async function renderPosDevicesPane(target) {
-  const myFingerprint = DeviceTracker.getFingerprint();
+export async function renderPosDevicesPane(target, ctx, preset = {}) {
+  let shops = [];
+  let terminals = [];
+  let shopFilter = preset.shop || '';
+  let search = '';
+  let unbind = () => {};
+  let channel = null;
+  let reloadTimer = null;
 
   target.innerHTML = `
-    <div class="settings-pane-header" style="display:flex; justify-content:space-between; align-items:center;">
-      <div>
-        <h2>POS devices</h2>
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:2px;">Manage connected POS terminals, registers, and thermal receipt printers.</p>
-      </div>
-      <div style="display:flex; gap:8px;">
-        <button class="btn btn-outline btn-sm" id="btn-refresh-devices">
-          <i data-lucide="refresh-cw"></i> Refresh
-        </button>
-        <button class="btn btn-teal-primary btn-sm" id="btn-add-printer">
-          <i data-lucide="plus"></i> Add POS / Printer
-        </button>
+    <div class="st-toolbar">
+      <div>${ctx.canManage ? '<button class="btn btn-teal-primary" id="btn-add-pos">Add POS</button>' : ''}</div>
+      <div class="st-tools">
+        <div><label>Shop</label><select id="pos-shop-filter"><option value="">All</option></select></div>
+        <input type="search" id="pos-search" placeholder="Search" class="hidden" />
+        <button type="button" class="toolbar-icon-btn" id="pos-search-toggle" title="Search"><i data-lucide="search"></i></button>
+        <button type="button" class="toolbar-icon-btn" id="pos-activity" title="Activity log"><i data-lucide="history"></i></button>
+        <button type="button" class="toolbar-icon-btn" id="pos-refresh" title="Refresh"><i data-lucide="refresh-cw"></i></button>
       </div>
     </div>
+    <div id="pos-table" style="overflow-x:auto;"></div>
+    <div style="height:18px;"></div>`;
+  if (window.lucide) window.lucide.createIcons({ root: target });
 
-    <div style="padding:20px;">
-      <h3 style="font-size:0.9rem; font-weight:700; margin-bottom:10px; color:var(--text-main);">Active POS Terminals & Sessions</h3>
-      <div id="settings-sessions-table" style="margin-bottom:28px; border:1px solid var(--border-subtle); border-radius:8px; overflow:hidden;"></div>
+  const filterEl = target.querySelector('#pos-shop-filter');
 
-      <h3 style="font-size:0.9rem; font-weight:700; margin-bottom:10px; color:var(--text-main);">Registered Hardware Printers</h3>
-      <div id="settings-printers-table" style="border:1px solid var(--border-subtle); border-radius:8px; overflow:hidden;"></div>
-    </div>
-  `;
+  async function load() {
+    const holder = target.querySelector('#pos-table');
+    if (!terminals.length) holder.innerHTML = '<div class="st-empty">Loading POS devices...</div>';
+    const [shopRes, termRes] = await Promise.all([
+      supabase.from('shops').select('id, name').order('name'),
+      supabase.from('pos_terminals').select('*').is('deleted_at', null).order('created_at'),
+    ]);
+    shops = shopRes.data || [];
+    if (termRes.error) {
+      holder.innerHTML = `<div class="st-empty" style="color:var(--color-danger);">${esc(termRes.error.message)}<br>Run the 20261130 migration in Supabase first.</div>`;
+      return;
+    }
+    terminals = termRes.data || [];
+    filterEl.innerHTML = '<option value="">All</option>' + shops.map((s) => `<option value="${s.id}" ${s.id === shopFilter ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+    render();
+  }
 
-  async function loadAllDevices() {
-    let sessQuery = supabase
-      .from('pos_device_sessions')
-      .select('*, profiles(full_name, email), shops(name)')
-      .order('last_seen_at', { ascending: false });
-    let devQuery = supabase.from('pos_devices').select('*').order('created_at');
+  const shopName = (id) => shops.find((s) => s.id === id)?.name || '-';
 
-    sessQuery = scoped(sessQuery);
-    devQuery = scoped(devQuery);
+  function render() {
+    unbind();
+    const holder = target.querySelector('#pos-table');
+    const items = terminals.filter((t) =>
+      (!shopFilter || t.shop_id === shopFilter) &&
+      (!search || `${t.name} ${t.pos_key} ${shopName(t.shop_id)}`.toLowerCase().includes(search)));
 
-    const [{ data: sessions }, { data: devices }] = await Promise.all([sessQuery, devQuery]);
-    const now = Date.now();
-
-    renderDataTable({
-      targetId: 'settings-sessions-table',
-      columns: [
-        {
-          label: 'Terminal Name',
-          key: 'device_name',
-          render: (val, row) => `
-            <strong>${val || 'POS Terminal'}</strong>
-            ${row.device_fingerprint === myFingerprint ? '<span class="badge badge-teal" style="margin-left:6px;">THIS DEVICE</span>' : ''}
-          `,
-        },
-        { label: 'Cashier', key: 'profiles', render: (p) => p?.full_name || p?.email || 'Staff' },
-        {
-          label: 'Status',
-          key: 'last_seen_at',
-          render: (lastSeen, row) => {
-            const diffMin = Math.round((now - new Date(lastSeen).getTime()) / 60000);
-            if (!row.is_active) return `<span class="badge" style="background:#fee2e2; color:#ef4444;">REVOKED</span>`;
-            if (diffMin <= 2) return `<span class="badge badge-teal">ONLINE</span>`;
-            return `<span class="badge">Idle (${diffMin}m ago)</span>`;
-          },
-        },
-      ],
-      data: sessions || [],
-      onAction: (_, id) => {
-        const item = sessions.find((s) => s.id === id);
-        if (item) toggleSession(item, loadAllDevices);
-      },
-    });
-
-    const sessWrap = document.getElementById('settings-sessions-table');
-    if (sessWrap) {
-      sessWrap.querySelectorAll('button[data-row-id]').forEach((btn) => {
-        const item = (sessions || []).find((s) => s.id === btn.dataset.rowId);
-        if (item) {
-          btn.textContent = item.is_active ? 'Revoke' : 'Reinstate';
-          if (item.is_active) btn.classList.add('text-danger');
-        }
-      });
+    if (!items.length) {
+      holder.innerHTML = `<div class="st-empty">${terminals.length ? 'No POS devices match.' : 'No POS devices yet. Add a POS, then enter its key in the POS app.'}</div>`;
+      return;
     }
 
-    renderDataTable({
-      targetId: 'settings-printers-table',
-      columns: [
-        { label: 'Device / Printer', key: 'device_name', render: (v) => `<strong>${v}</strong>` },
-        { label: 'Code', key: 'device_code', render: (c) => `<code>${c}</code>` },
-        { label: 'Protocol', key: 'printer_type', render: (t) => (t || 'USB').toUpperCase() },
-        { label: 'Paper', key: 'paper_width', render: (w) => `${w || 80}mm` },
-        { label: 'IP / Host', key: 'printer_ip', render: (ip) => ip || 'Local' },
-      ],
-      data: devices || [],
-      onAction: (_, id) => {
-        const dev = devices.find((d) => d.id === id);
-        if (dev) openHardwareModal(dev, loadAllDevices);
+    holder.innerHTML = `
+      <table class="st-table">
+        <thead><tr><th>Shop name</th><th>POS name</th><th>POS key</th><th>Platform</th><th>Status</th><th>Last seen</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${items.map((t) => {
+            const linked = !!t.device_fingerprint;
+            const menu = [
+              ...(ctx.canManage ? [
+                { act: 'edit', icon: 'pencil', label: 'Edit' },
+                { act: 'toggle', icon: t.is_active ? 'ban' : 'circle-check', label: t.is_active ? 'Deactivate' : 'Activate' },
+              ] : []),
+              { act: 'key', icon: 'key-round', label: 'Show POS key' },
+              { act: 'log', icon: 'history', label: 'Activity' },
+              ...(ctx.canManage ? [
+                '-',
+                ...(linked ? [{ act: 'unlink', icon: 'unlink', label: 'Unlink device' }] : []),
+                { act: 'regen', icon: 'refresh-cw', label: 'New POS key' },
+                { act: 'delete', icon: 'trash-2', label: 'Delete', danger: true },
+              ] : []),
+            ];
+            return `<tr>
+              <td class="muted">${esc(shopName(t.shop_id))}</td>
+              <td><strong>${esc(t.name)}</strong>
+                  <span class="st-subtext">${linked
+                    ? `Linked${t.name_source === 'device' ? ' &middot; named on the device' : ''}${t.app_version ? ` &middot; v${esc(t.app_version)}` : ''}`
+                    : '<span style="color:#d97706;">Waiting for the device to enter the key</span>'}</span></td>
+              <td><span class="st-key"><code>${esc(t.pos_key)}</code>
+                  <button type="button" class="st-copy" data-copy="${esc(t.pos_key)}" title="Copy key"><i data-lucide="copy"></i></button></span></td>
+              <td>${esc(PLATFORMS[t.platform] || t.platform)}</td>
+              <td><span class="st-status ${t.is_active ? 'on' : 'off'}">${t.is_active ? 'Active' : 'Inactive'}</span></td>
+              <td class="muted">${linked ? timeAgo(t.last_seen_at) : '-'}</td>
+              <td>${kebabHtml(t.id, menu)}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+    if (window.lucide) window.lucide.createIcons({ root: holder });
+
+    holder.querySelectorAll('[data-copy]').forEach((b) => {
+      b.onclick = () => copyText(b.dataset.copy);
+    });
+    unbind = bindKebabs(holder, (act, id) => {
+      const t = terminals.find((x) => x.id === id);
+      if (!t) return;
+      if (act === 'edit') openTerminalModal(t);
+      if (act === 'toggle') setActive(t);
+      if (act === 'key') showKeyDialog(t);
+      if (act === 'log') openActivity(t);
+      if (act === 'unlink') unlink(t);
+      if (act === 'regen') regenerateKey(t);
+      if (act === 'delete') removeTerminal(t);
+    });
+  }
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); Toast.success('Copied.'); }
+    catch (e) { Toast.error('Could not copy. Select the text and copy it.'); }
+  }
+
+  // ---- add / edit -----------------------------------------------------------
+  function openTerminalModal(t) {
+    const isEdit = !!t;
+    const defaultShop = t?.shop_id || shopFilter || globalState.activeShopId || shops[0]?.id;
+    Modal.open({
+      title: isEdit ? `Edit POS: ${esc(t.name)}` : 'Add POS',
+      content: `
+        <form id="form-pos">
+          <div class="form-group"><label>POS name</label>
+            <input type="text" name="name" required maxlength="60" value="${esc(t?.name || '')}" placeholder="e.g. Counter 1" /></div>
+          <div class="form-group"><label>Shop</label>
+            <select name="shop_id">${shops.map((s) => `<option value="${s.id}" ${s.id === defaultShop ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+          <div class="form-group"><label>Platform</label>
+            <select name="platform">${Object.entries(PLATFORMS).map(([v, l]) => `<option value="${v}" ${(t?.platform || 'android') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+          ${isEdit && t.device_fingerprint ? '<p class="hint" style="font-size:0.78rem; color:var(--text-muted);">The POS app can also rename this device from its own settings. The newest name wins and both changes are logged.</p>' : ''}
+          <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Save' : 'Add POS'}</button>
+        </form>`,
+      onSubmit: async (fd) => {
+        const name = String(fd.name || '').trim();
+        if (!name) return false;
+        if (isEdit) {
+          const patch = { name, shop_id: fd.shop_id, platform: fd.platform };
+          if (name !== t.name) patch.name_source = 'backoffice';
+          const { error } = await supabase.from('pos_terminals').update(patch).eq('id', t.id);
+          if (error) { Toast.error(friendly(error)); return false; }
+          Toast.success('POS updated.');
+          await load();
+        } else {
+          const { data, error } = await supabase.from('pos_terminals')
+            .insert([{ name, shop_id: fd.shop_id, platform: fd.platform, created_by: globalState.user?.id }])
+            .select('*').single();
+          if (error) { Toast.error(friendly(error)); return false; }
+          await load();
+          showKeyDialog(data, true);
+          return false; // the key dialog replaced this one
+        }
       },
     });
   }
 
-  target.querySelector('#btn-refresh-devices').onclick = loadAllDevices;
-  target.querySelector('#btn-add-printer').onclick = () => openHardwareModal(null, loadAllDevices);
-  await loadAllDevices();
-}
+  const friendly = (e) =>
+    e.code === '23505' ? 'A POS with this name already exists in that shop.' : e.message || 'Something went wrong.';
 
-async function toggleSession(device, onDone) {
-  const nextState = !device.is_active;
-  if (!confirm(`${nextState ? 'Reinstate' : 'Revoke'} access for "${device.device_name}"?`)) return;
-  const { error } = await supabase
-    .from('pos_device_sessions')
-    .update({ is_active: nextState, updated_at: new Date().toISOString() })
-    .eq('id', device.id);
-  if (error) Toast.error(error.message);
-  else {
-    Toast.success('Terminal access updated.');
-    await onDone();
+  function showKeyDialog(t, justCreated = false) {
+    Modal.open({
+      title: justCreated ? 'POS added' : `POS key: ${esc(t.name)}`,
+      content: `
+        <p style="font-size:0.875rem; color:var(--text-muted);">Open the QuickSell POS app on the device, go to <strong>Settings &gt; Register this device</strong> and enter this key.</p>
+        <div class="st-keybox"><strong>${esc(t.pos_key)}</strong></div>
+        <p style="font-size:0.78rem; color:var(--text-muted);">One key works on one device. You can rename the device later in the app and the new name appears here.</p>
+        <div style="display:flex; gap:10px; margin-top:16px;">
+          <button type="button" class="btn btn-teal-primary" id="btn-copy-key" style="flex:1;">Copy key</button>
+          <button type="button" class="btn btn-outline" id="btn-close-key">Done</button>
+        </div>`,
+    });
+    setTimeout(() => {
+      const c = document.getElementById('btn-copy-key');
+      const d = document.getElementById('btn-close-key');
+      if (c) c.onclick = () => copyText(t.pos_key);
+      if (d) d.onclick = () => Modal.close();
+    }, 30);
   }
+
+  // ---- row actions ----------------------------------------------------------
+  async function setActive(t) {
+    const next = !t.is_active;
+    if (!next && !window.confirm(`Deactivate "${t.name}"? The device will not be able to sign in until you activate it again.`)) return;
+    const { error } = await supabase.from('pos_terminals').update({ is_active: next }).eq('id', t.id);
+    if (error) return Toast.error(friendly(error));
+    Toast.success(next ? 'POS activated.' : 'POS deactivated.');
+    load();
+  }
+
+  async function unlink(t) {
+    if (!window.confirm(`Unlink the device from "${t.name}"? The POS key can then be entered on another device.`)) return;
+    const { error } = await supabase.from('pos_terminals')
+      .update({ device_fingerprint: null, device_name: null, linked_at: null }).eq('id', t.id);
+    if (error) return Toast.error(friendly(error));
+    Toast.success('Device unlinked.');
+    load();
+  }
+
+  async function regenerateKey(t) {
+    if (!window.confirm(`Create a new POS key for "${t.name}"? The old key stops working for new registrations.`)) return;
+    for (let i = 0; i < 5; i += 1) {
+      const key = 'QS' + String(Math.floor(Math.random() * 1e8)).padStart(8, '0');
+      const { data, error } = await supabase.from('pos_terminals').update({ pos_key: key }).eq('id', t.id).select('*').single();
+      if (!error) { await load(); showKeyDialog(data); return; }
+      if (error.code !== '23505') return Toast.error(friendly(error));
+    }
+    Toast.error('Could not create a new key. Try again.');
+  }
+
+  async function removeTerminal(t) {
+    if (!window.confirm(`Delete "${t.name}"? Its POS key stops working. The history stays in the activity log.`)) return;
+    const { error } = await supabase.from('pos_terminals').update({ deleted_at: new Date().toISOString(), device_fingerprint: null }).eq('id', t.id);
+    if (error) return Toast.error(friendly(error));
+    Toast.success('POS deleted.');
+    load();
+  }
+
+  // ---- activity log ---------------------------------------------------------
+  const eventText = (e, name) => {
+    const d = e.details || {};
+    const who = e.actor_label || 'Someone';
+    const pos = `"${esc(d.name || name || 'POS')}"`;
+    switch (e.event_type) {
+      case 'created': return `${esc(who)} added POS ${pos} (${esc(PLATFORMS[d.platform] || d.platform || '')})`;
+      case 'renamed': return `POS renamed from "${esc(d.from)}" to "${esc(d.to)}" ${d.by === 'device' ? `on the device (signed in as ${esc(who)})` : `by ${esc(who)}`}`;
+      case 'activated': return `${esc(who)} activated ${pos}`;
+      case 'deactivated': return `${esc(who)} deactivated ${pos}`;
+      case 'moved': return `${esc(who)} moved ${pos} to ${esc(shopName(d.to_shop))}`;
+      case 'linked': return `Device linked to ${pos}${d.app_version ? ` (app v${esc(d.app_version)})` : ''}, signed in as ${esc(who)}`;
+      case 'unlinked': return `${esc(who)} unlinked the device from ${pos}`;
+      case 'key_regenerated': return `${esc(who)} created a new POS key for ${pos}`;
+      case 'deleted': return `${esc(who)} deleted ${pos}`;
+      default: return esc(e.event_type);
+    }
+  };
+
+  async function openActivity(t) {
+    Modal.open({ title: t ? `Activity: ${esc(t.name)}` : 'POS activity', content: '<div class="st-empty">Loading...</div>' });
+    let q = supabase.from('pos_terminal_events').select('*').order('created_at', { ascending: false }).limit(100);
+    if (t) q = q.eq('terminal_id', t.id);
+    else if (shopFilter) q = q.eq('shop_id', shopFilter);
+    const { data, error } = await q;
+    const body = document.querySelector('#global-modal .modal-body-content');
+    if (!body) return;
+    if (error) { body.innerHTML = `<div class="st-empty" style="color:var(--color-danger);">${esc(error.message)}</div>`; return; }
+    if (!data.length) { body.innerHTML = '<div class="st-empty">No activity yet.</div>'; return; }
+    const names = new Map(terminals.map((x) => [x.id, x.name]));
+    body.innerHTML = `<div style="max-height:60vh; overflow-y:auto;">${data.map((e) =>
+      `<div class="st-log-row"><time>${new Date(e.created_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</time><span>${eventText(e, names.get(e.terminal_id))}</span></div>`).join('')}</div>`;
+  }
+
+  // ---- wiring ---------------------------------------------------------------
+  const add = target.querySelector('#btn-add-pos');
+  if (add) add.onclick = () => openTerminalModal(null);
+  target.querySelector('#pos-refresh').onclick = load;
+  target.querySelector('#pos-activity').onclick = () => openActivity(null);
+  filterEl.onchange = () => { shopFilter = filterEl.value; render(); };
+  const searchEl = target.querySelector('#pos-search');
+  target.querySelector('#pos-search-toggle').onclick = () => {
+    searchEl.classList.toggle('hidden');
+    if (!searchEl.classList.contains('hidden')) searchEl.focus();
+    else { search = ''; searchEl.value = ''; render(); }
+  };
+  searchEl.oninput = () => { search = searchEl.value.trim().toLowerCase(); render(); };
+
+  // a device linking or renaming itself shows up here without a refresh
+  channel = supabase
+    .channel(`pos_terminals_${Date.now()}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_terminals' }, () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(load, 400);
+    })
+    .subscribe();
+
+  await load();
+  return () => {
+    unbind();
+    clearTimeout(reloadTimer);
+    if (channel) supabase.removeChannel(channel);
+  };
 }
 
-function openHardwareModal(dev, onSaved) {
+// =========================================================================
+// 3. PRINTERS (kept from the old POS devices page)
+// =========================================================================
+export async function renderPrintersPane(target, ctx) {
+  target.innerHTML = `
+    <h2 class="st-card-title">Printers</h2>
+    <div class="st-card-sub">Thermal receipt printers connected to the POS.</div>
+    <div class="st-toolbar" style="padding-top:14px;">
+      <div>${ctx.canManage ? '<button class="btn btn-teal-primary" id="btn-add-printer">Add printer</button>' : ''}</div>
+    </div>
+    <div id="printers-table" style="overflow-x:auto;"></div>`;
+
+  async function load() {
+    const holder = target.querySelector('#printers-table');
+    const { data, error } = await scoped(supabase.from('pos_devices').select('*').order('created_at'));
+    if (error) { holder.innerHTML = `<div class="st-empty" style="color:var(--color-danger);">${esc(error.message)}</div>`; return; }
+    if (!data.length) { holder.innerHTML = '<div class="st-empty">No printers added.</div>'; return; }
+    holder.innerHTML = `
+      <table class="st-table">
+        <thead><tr><th>Printer</th><th>Code</th><th>Connection</th><th>Paper</th><th>IP / Host</th><th></th></tr></thead>
+        <tbody>${data.map((d) => `<tr>
+          <td><strong>${esc(d.device_name)}</strong></td><td><code>${esc(d.device_code)}</code></td>
+          <td>${esc((d.printer_type || 'usb').toUpperCase())}</td><td>${d.paper_width || 80}mm</td><td class="muted">${esc(d.printer_ip || 'Local')}</td>
+          <td>${ctx.canManage ? `<button class="btn btn-outline btn-sm" data-edit="${d.id}">Edit</button>` : ''}</td></tr>`).join('')}</tbody>
+      </table>`;
+    holder.querySelectorAll('[data-edit]').forEach((b) => {
+      b.onclick = () => openPrinterModal(data.find((d) => d.id === b.dataset.edit), load);
+    });
+  }
+  const add = target.querySelector('#btn-add-printer');
+  if (add) add.onclick = () => openPrinterModal(null, load);
+  await load();
+}
+
+function openPrinterModal(dev, onSaved) {
   const isEdit = !!dev;
   Modal.open({
-    title: isEdit ? `Edit: ${dev.device_name}` : 'Add POS Device / Printer',
+    title: isEdit ? `Edit: ${esc(dev.device_name)}` : 'Add printer',
     content: `
       <form id="form-device-save">
-        <div class="form-group">
-          <label>Device / Printer Name</label>
-          <input type="text" name="device_name" required value="${dev?.device_name || ''}" placeholder="Counter 1 Receipt Printer" />
-        </div>
-        <div class="form-group">
-          <label>Identifier Code</label>
-          <input type="text" name="device_code" required value="${dev?.device_code || `POS-${Date.now().toString().slice(-4)}`}" />
-        </div>
+        <div class="form-group"><label>Printer name</label>
+          <input type="text" name="device_name" required value="${esc(dev?.device_name || '')}" placeholder="Counter 1 receipt printer" /></div>
+        <div class="form-group"><label>Identifier code</label>
+          <input type="text" name="device_code" required value="${esc(dev?.device_code || `PRN-${Date.now().toString().slice(-4)}`)}" /></div>
         <div class="form-row" style="display:flex; gap:12px;">
-          <div class="form-group" style="flex:1;">
-            <label>Connection Type</label>
+          <div class="form-group" style="flex:1;"><label>Connection</label>
             <select name="printer_type">
               <option value="network" ${dev?.printer_type === 'network' ? 'selected' : ''}>Network (TCP/IP)</option>
               <option value="bluetooth" ${dev?.printer_type === 'bluetooth' ? 'selected' : ''}>Bluetooth</option>
-              <option value="usb" ${dev?.printer_type === 'usb' ? 'selected' : ''}>Direct USB</option>
-            </select>
-          </div>
-          <div class="form-group" style="flex:1;">
-            <label>Paper Width</label>
-            <select name="paper_width">
-              <option value="80" ${dev?.paper_width === 80 ? 'selected' : ''}>80mm</option>
-              <option value="58" ${dev?.paper_width === 58 ? 'selected' : ''}>58mm</option>
-            </select>
-          </div>
+              <option value="usb" ${dev?.printer_type === 'usb' ? 'selected' : ''}>USB</option>
+            </select></div>
+          <div class="form-group" style="flex:1;"><label>Paper width</label>
+            <select name="paper_width"><option value="80" ${dev?.paper_width === 80 ? 'selected' : ''}>80mm</option><option value="58" ${dev?.paper_width === 58 ? 'selected' : ''}>58mm</option></select></div>
         </div>
-        <div class="form-group">
-          <label>Network IP Address (Optional)</label>
-          <input type="text" name="printer_ip" value="${dev?.printer_ip || ''}" placeholder="192.168.1.150" />
-        </div>
-        <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Update Device' : 'Save Device'}</button>
-      </form>
-    `,
-    onSubmit: async (formData) => {
+        <div class="form-group"><label>Network IP address (optional)</label>
+          <input type="text" name="printer_ip" value="${esc(dev?.printer_ip || '')}" placeholder="192.168.1.150" /></div>
+        <button type="submit" class="btn btn-teal-primary btn-block">${isEdit ? 'Update' : 'Save'}</button>
+      </form>`,
+    onSubmit: async (f) => {
       const payload = {
-        shop_id: globalState.activeShopId,
-        device_name: formData.device_name,
-        device_code: formData.device_code,
-        printer_type: formData.printer_type,
-        paper_width: parseInt(formData.paper_width),
-        printer_ip: formData.printer_ip || null,
+        shop_id: globalState.activeShopId, device_name: f.device_name, device_code: f.device_code,
+        printer_type: f.printer_type, paper_width: parseInt(f.paper_width, 10), printer_ip: f.printer_ip || null,
       };
       const { error } = isEdit
         ? await supabase.from('pos_devices').update(payload).eq('id', dev.id)
         : await supabase.from('pos_devices').insert([payload]);
-
-      if (error) Toast.error(error.message);
-      else {
-        Toast.success('POS device saved.');
-        await onSaved();
-      }
+      if (error) { Toast.error(error.message); return false; }
+      Toast.success('Printer saved.');
+      await onSaved();
     },
   });
 }
