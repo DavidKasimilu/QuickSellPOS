@@ -728,6 +728,9 @@ function applyMenuRights(state) {
     btn.classList.toggle('hidden', !!needed && !hasRight(needed));
   });
 
+  const settingsLink = document.querySelector('.sidebar-nav a[data-nav="settings"]');
+  if (settingsLink) settingsLink.classList.toggle('hidden', !hasRight('settings.view'));
+
   const dashboardLink = document.querySelector('.sidebar-nav a[data-nav="dashboard"]');
   if (dashboardLink) dashboardLink.classList.toggle('hidden', !hasRight('dashboard.view'));
 

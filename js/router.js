@@ -236,7 +236,7 @@ const routes = {
 
   // --- SETTINGS ROUTE ---
   '#settings': {
-    title: 'Store Settings & Registers',
+    title: 'Settings',
     loader: () => import('./views/settings.js'),
     navKey: 'settings',
   },
