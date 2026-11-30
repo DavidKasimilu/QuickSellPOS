@@ -2,7 +2,8 @@
 // Used two ways:
 //   1. as its own page          -> mount(container)
 //   2. inside Sales > Shifts tab -> renderShiftsPanel(target, opts) + openStartCloseModal(opts)
-// Both share the same table, the same View / Close buttons and the same Start / Close modal.
+// Both share the same table (click a row to open the shift) and the same Start / Close modal.
+// A shift opens on its own page: #shifts?id=<id> (back arrow returns to #shifts instantly from memory).
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
 import { renderDataTable } from '../components/DataTable.js';
@@ -77,51 +78,60 @@ function bindTable(target, reload) {
   // One delegated listener per target: survives every re-render of the table.
   target.addEventListener('click', (e) => {
     const ctx = panelCtx.get(target);
-    const viewBtn = e.target.closest('[data-shift-view]');
-    if (viewBtn) { openShiftDetail(viewBtn.dataset.shiftView, { onChanged: ctx?.reload }); return; }
     const closeBtn = e.target.closest('[data-shift-close]');
-    if (closeBtn) openCloseShift(closeBtn.dataset.shiftClose, { onDone: ctx?.reload });
+    if (closeBtn) { openCloseShift(closeBtn.dataset.shiftClose, { onDone: ctx?.reload }); return; }
+    const tr = e.target.closest('tr[data-shift-id]');
+    if (tr) openShiftDetail(tr.dataset.shiftId);                // the whole row opens the shift
+  });
+  // start loading the shift as soon as the pointer is over its row, so the page opens instantly
+  target.addEventListener('pointerover', (e) => {
+    const tr = e.target.closest('tr[data-shift-id]');
+    if (tr && tr !== target._lastHover) { target._lastHover = tr; prefetchShift(tr.dataset.shiftId); }
   });
 }
 
 function renderShiftsTable(target, rows) {
   const canClose = isManager();
   const cur = esc(currencyCode());
-  renderDataTable({
-    targetId: target.id,
-    columns: [
-      {
-        label: 'Actions', key: 'id', sticky: 'left',
-        render: (id, row) => `
-          <button type="button" class="btn btn-primary btn-sm" data-shift-view="${esc(id)}">View</button>
-          ${row.status === 'open' && canClose ? `<button type="button" class="btn btn-outline btn-sm text-danger" data-shift-close="${esc(id)}" style="margin-left:6px;">Close</button>` : ''}`,
+  const columns = [
+    {
+      label: 'Staff Member', key: 'opener',
+      render: (opener, row) => `<span data-sid="${esc(row.id)}" hidden></span><strong>${esc(personName(opener) || 'Staff')}</strong>` +
+        (row.closer ? `<div style="font-size:0.75rem; color:var(--text-muted);">closed by ${esc(personName(row.closer))}</div>` : ''),
+    },
+    { label: 'Store', key: 'shop_name', render: (v) => esc(v || '-') },
+    { label: 'Opened At', key: 'opened_at', render: (d) => esc(stamp(d)) },
+    { label: 'Closed At', key: 'closed_at', render: (d) => (d ? esc(stamp(d)) : '<span class="badge badge-teal">OPEN</span>') },
+    { label: 'Float', key: 'opening_cash', align: 'right', render: (v) => `${money(v)} ${cur}` },
+    { label: 'Sales', key: 'total_sales', align: 'right', render: (v) => `<strong>${money(v)} ${cur}</strong>` },
+    { label: 'Counted Cash', key: 'actual_cash', align: 'right', render: (v) => (v == null ? '-' : `${money(v)} ${cur}`) },
+    {
+      label: 'Difference', key: 'cash_variance', align: 'right',
+      render: (v) => {
+        if (v == null) return '-';
+        const n = Number(v);
+        return `<span style="color:${n < 0 ? 'var(--color-danger)' : n > 0 ? 'var(--teal-600)' : 'inherit'}; font-weight:600;">${n > 0 ? '+' : ''}${money(n)}</span>`;
       },
-      {
-        label: 'Staff Member', key: 'opener',
-        render: (opener, row) => `<strong>${esc(personName(opener) || 'Staff')}</strong>` +
-          (row.closer ? `<div style="font-size:0.75rem; color:var(--text-muted);">closed by ${esc(personName(row.closer))}</div>` : ''),
-      },
-      { label: 'Store', key: 'shop_name', render: (v) => esc(v || '-') },
-      { label: 'Opened At', key: 'opened_at', render: (d) => esc(stamp(d)) },
-      { label: 'Closed At', key: 'closed_at', render: (d) => (d ? esc(stamp(d)) : '<span class="badge badge-teal">OPEN</span>') },
-      { label: 'Float', key: 'opening_cash', align: 'right', render: (v) => `${money(v)} ${cur}` },
-      { label: 'Sales', key: 'total_sales', align: 'right', render: (v) => `<strong>${money(v)} ${cur}</strong>` },
-      { label: 'Counted Cash', key: 'actual_cash', align: 'right', render: (v) => (v == null ? '-' : `${money(v)} ${cur}`) },
-      {
-        label: 'Difference', key: 'cash_variance', align: 'right',
-        render: (v) => {
-          if (v == null) return '-';
-          const n = Number(v);
-          return `<span style="color:${n < 0 ? 'var(--color-danger)' : n > 0 ? 'var(--teal-600)' : 'inherit'}; font-weight:600;">${n > 0 ? '+' : ''}${money(n)}</span>`;
-        },
-      },
-    ],
-    data: rows,
+    },
+  ];
+  if (canClose) {
+    columns.push({
+      label: 'Actions', key: 'id', align: 'right',
+      render: (id, row) => (row.status === 'open'
+        ? `<button type="button" class="btn btn-outline btn-sm text-danger" data-shift-close="${esc(id)}">Close</button>` : ''),
+    });
+  }
+  renderDataTable({ targetId: target.id, columns, data: rows });
+
+  // every row opens its shift
+  target.querySelectorAll('tbody tr').forEach((tr) => {
+    const marker = tr.querySelector('[data-sid]');
+    if (marker) { tr.dataset.shiftId = marker.dataset.sid; tr.classList.add('row-clickable'); }
   });
 }
 
 /**
- * Renders the shifts table (with View / Close buttons) into `target`.
+ * Renders the shifts table (click a row to open it) into `target`.
  * opts: { from, to, status, cashierId, onRows(rows) }
  * Returns the rows that were loaded.
  */
@@ -143,22 +153,22 @@ export async function renderShiftsPanel(target, opts = {}) {
   return rows;
 }
 
-// ====================================================================== shift detail
-export async function openShiftDetail(id, opts = {}) {
-  try {
-    await openShiftDetailInner(id, opts);
-  } catch (err) {
-    console.error('[Shifts] Could not open shift detail:', err);
-    Toast.error(err.message || 'Could not load this shift.');
-  }
+// ====================================================================== shift detail (full page)
+// A shift opens on its own page (#shifts?id=<id>) with a back arrow to the Shifts list.
+// It paints at once from what the list already knows (or from memory when it was opened before),
+// then fills in the receipts and cash movements as they arrive.
+export function openShiftDetail(id) {
+  window.location.hash = `#shifts?id=${encodeURIComponent(id)}`;
 }
 
-async function openShiftDetailInner(id, opts) {
+const bundleCache = new Map();      // shift id -> { at, data }
+const bundleInflight = new Map();   // shift id -> Promise
+const BUNDLE_TTL = 45000;
+
+async function fetchShiftBundle(id) {
   const { data: s, error } = await supabase.rpc('shift_payload', { p_shift_id: id });
   if (error) throw new Error(error.message);
   if (!s) throw new Error('This shift could not be found.');
-  const t = s.totals || {};
-  const cur = esc(currencyCode());
   const windowEnd = s.closed_at || new Date().toISOString();
 
   // Filtered by shift / store id only (not the sidebar's active shop) so a shift from any store opens correctly.
@@ -175,7 +185,7 @@ async function openShiftDetailInner(id, opts) {
     .eq('shop_id', s.shop_id).gte('created_at', s.opened_at).lte('created_at', windowEnd);
   const shopQ = supabase.from('shops').select('name').eq('id', s.shop_id).maybeSingle();
 
-  // one query failing must not blank out the whole view
+  // one query failing must not blank out the whole page
   const [ordersRes, payRes, cashRes, voidRes, shopRes] = await Promise.allSettled([ordersQ, payQ, cashQ, voidQ, shopQ]);
   const settled = (res, label) => {
     if (res.status === 'rejected') { console.error(`[Shifts] ${label} query threw:`, res.reason); return []; }
@@ -195,8 +205,7 @@ async function openShiftDetailInner(id, opts) {
   const cashierIds = [...new Set(cashMovesRaw.map((c) => c.cashier_id).filter(Boolean))];
   let cashierNames = {};
   if (cashierIds.length) {
-    const { data: names, error: namesErr } = await supabase.from('profiles').select('id, full_name, email').in('id', cashierIds);
-    if (namesErr) console.error('[Shifts] profile name lookup error:', namesErr.message);
+    const { data: names } = await supabase.from('profiles').select('id, full_name, email').in('id', cashierIds);
     cashierNames = Object.fromEntries((names || []).map((n) => [n.id, n]));
   }
 
@@ -214,29 +223,75 @@ async function openShiftDetailInner(id, opts) {
     })),
   ].sort((a, b) => new Date(b.at) - new Date(a.at));
 
-  const eventColor = (k) => (k === 'cash-in' ? 'var(--teal-600)' : 'var(--color-danger)');
-  const row = (l, v, strong) => `<div style="display:flex; justify-content:space-between; gap:12px; padding:6px 0; border-bottom:1px solid var(--border-subtle); font-size:0.9rem;"><span style="color:var(--text-muted);">${l}</span><span style="${strong ? 'font-weight:700;' : ''} text-align:right;">${v}</span></div>`;
-  const canClose = s.status === 'open' && isManager();
+  return { s, orders, byMethod, events, shopName };
+}
 
-  Modal.open({
-    title: `Shift: ${esc(shopName || 'Store')} - ${esc(stamp(s.opened_at))}`,
-    content: `
-      <div style="background:var(--bg-surface); border-radius:8px; padding:12px 14px; margin-bottom:14px;">
-        ${row('Status', s.status === 'open' ? '<span class="badge badge-teal">OPEN</span>' : '<span class="badge">CLOSED</span>')}
+function loadShiftBundle(id, { force = false } = {}) {
+  const hit = bundleCache.get(id);
+  if (!force && hit && Date.now() - hit.at < BUNDLE_TTL) return Promise.resolve(hit.data);
+  if (bundleInflight.has(id)) return bundleInflight.get(id);
+  const p = fetchShiftBundle(id)
+    .then((data) => { bundleCache.set(id, { at: Date.now(), data }); return data; })
+    .finally(() => bundleInflight.delete(id));
+  bundleInflight.set(id, p);
+  return p;
+}
+
+function prefetchShift(id) {
+  loadShiftBundle(id).catch(() => {});
+}
+
+// what the list already knows, shaped like the full payload, so the page can paint before anything is fetched
+function seedAsShift(row) {
+  return {
+    status: row.status, opened_at: row.opened_at, closed_at: row.closed_at, shop_id: row.shop_id,
+    opening_cash: row.opening_cash, actual_cash: row.actual_cash, cash_variance: row.cash_variance, expected_cash: row.expected_cash,
+    opened_by_name: personName(row.opener), closed_by_name: personName(row.closer),
+    totals: { orders_count: row.orders_count, total_sales: row.total_sales, expected_cash: row.expected_cash },
+  };
+}
+
+function shiftPageHtml(bundle, seed) {
+  const s = bundle ? bundle.s : seedAsShift(seed);
+  const t = s.totals || {};
+  const cur = esc(currencyCode());
+  const shopName = bundle?.shopName || seed?.shop_name || '';
+  const orders = bundle?.orders || [];
+  const events = bundle?.events || [];
+  const byMethod = bundle?.byMethod || {};
+  const canClose = s.status === 'open' && isManager();
+  const eventColor = (k) => (k === 'cash-in' ? 'var(--teal-600)' : 'var(--color-danger)');
+  const row = (l, v, strong) => `<div class="shift-row"><span>${l}</span><span style="${strong ? 'font-weight:700;' : ''}">${v}</span></div>`;
+  const loadingNote = '<p class="shift-empty">Loading...</p>';
+
+  return `
+    <div class="shift-head">
+      <button type="button" class="btn btn-outline btn-sm shift-back" id="shift-back" title="Back to Shifts"><i data-lucide="arrow-left"></i> Shifts</button>
+      <h3>${esc(shopName || 'Shift')} <span class="shift-when">${esc(stamp(s.opened_at))}</span></h3>
+      ${s.status === 'open' ? '<span class="badge badge-teal">OPEN</span>' : '<span class="badge">CLOSED</span>'}
+      <div class="shift-head-actions">
+        ${canClose ? '<button type="button" class="btn btn-outline btn-sm text-danger" id="shift-close">Close this shift</button>' : ''}
+        <button type="button" class="btn btn-outline btn-sm" id="shift-refresh">Refresh</button>
+      </div>
+    </div>
+
+    <div class="shift-grid">
+      <div class="chart-box shift-card">
+        <h4>Summary</h4>
         ${row('Store', esc(shopName || '-'))}
         ${row('Opened by', esc(s.opened_by_name || '-'))}
         ${row('Opened at', esc(stamp(s.opened_at)))}
         ${row('Closed by', esc(s.closed_by_name || (s.status === 'open' ? 'Still open' : '-')))}
         ${row('Closed at', esc(stamp(s.closed_at)))}
-        ${row('Device', esc(String(s.opened_device || '-').slice(0, 60)))}
+        ${bundle ? row('Device', esc(String(s.opened_device || '-').slice(0, 60))) : ''}
         ${row('Duration', esc(formatDuration(s.opened_at, s.closed_at)))}
-        <div style="height:6px;"></div>
+        <div style="height:8px;"></div>
         ${row('Opening cash (float)', `${money(s.opening_cash)} ${cur}`)}
         ${row('Orders', esc(t.orders_count ?? 0))}
         ${row('Total sales', `${money(t.total_sales)} ${cur}`, true)}
         ${Object.keys(byMethod).map((m) => row(`Paid by ${esc(METHOD_LABELS[m] || m)}`, `${money(byMethod[m])} ${cur}`)).join('')}
-        ${row('On credit (unpaid)', `${money(t.credit_sales)} ${cur}`)}
-        ${row('Cash in / out', `${money(t.cash_in)} / ${money(t.cash_out)}`)}
+        ${bundle ? row('On credit (unpaid)', `${money(t.credit_sales)} ${cur}`) : ''}
+        ${bundle ? row('Cash in / out', `${money(t.cash_in)} / ${money(t.cash_out)}`) : ''}
         ${row('Expected cash', `${money(s.expected_cash ?? t.expected_cash)} ${cur}`, true)}
         ${s.actual_cash != null ? row('Counted cash', `${money(s.actual_cash)} ${cur}`) : ''}
         ${s.cash_variance != null ? row('Difference', `${Number(s.cash_variance) > 0 ? '+' : ''}${money(s.cash_variance)} ${cur}`, true) : ''}
@@ -244,58 +299,74 @@ async function openShiftDetailInner(id, opts) {
         ${s.close_notes ? row('Closing note', esc(s.close_notes)) : ''}
       </div>
 
-      ${canClose ? `<button type="button" id="sd-close-shift" class="btn btn-outline text-danger" style="width:100%; margin-bottom:14px;">Close this shift</button>` : ''}
-
-      <h4 style="margin:0 0 8px; font-size:0.9rem;">Receipts in this shift (${orders.length})</h4>
-      <div style="max-height:300px; overflow-y:auto; border:1px solid var(--border-subtle); border-radius:6px; margin-bottom:14px;">
-        ${orders.length ? orders.map((o) => `
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:8px 10px; border-bottom:1px solid var(--border-subtle); font-size:0.85rem;">
-            <div style="min-width:0;">
-              <div><code>${esc(o.receipt_no)}</code>${o.is_deleted ? ' <span class="badge text-danger">VOIDED</span>' : ''}</div>
-              <div style="font-size:0.72rem; color:var(--text-muted);">${esc(new Date(o.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))} - ${esc(personName(o.cashier) || 'Unknown')}</div>
-            </div>
-            <div style="display:flex; align-items:center; gap:10px;">
+      <div class="shift-side">
+        <div class="chart-box shift-card">
+          <h4>Receipts in this shift ${bundle ? `(${orders.length})` : ''}</h4>
+          ${!bundle ? loadingNote : orders.length ? orders.map((o) => `
+            <div class="shift-receipt" data-receipt-id="${esc(o.id)}">
+              <div style="min-width:0;">
+                <div><code>${esc(o.receipt_no)}</code>${o.is_deleted ? ' <span class="badge text-danger">VOIDED</span>' : ''}</div>
+                <div class="shift-sub">${esc(new Date(o.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))} - ${esc(personName(o.cashier) || 'Unknown')}</div>
+              </div>
               <strong style="white-space:nowrap; ${o.is_deleted ? 'text-decoration:line-through; color:var(--text-muted);' : ''}">${money(o.total)} ${cur}</strong>
-              <button type="button" class="btn btn-primary btn-sm sd-receipt-view" data-receipt-id="${esc(o.id)}">View</button>
-            </div>
-          </div>`).join('') : '<p style="padding:14px; color:var(--text-muted); margin:0;">No receipts in this shift.</p>'}
+            </div>`).join('') : '<p class="shift-empty">No receipts in this shift.</p>'}
+          ${bundle && orders.length >= 300 ? '<p class="shift-sub" style="padding:8px 0 0;">Showing the latest 300 receipts.</p>' : ''}
+        </div>
+
+        <div class="chart-box shift-card">
+          <h4>Cash movements &amp; removed items ${bundle ? `(${events.length})` : ''}</h4>
+          ${!bundle ? loadingNote : events.length ? events.map((a) => `
+            <div class="shift-row" style="align-items:flex-start;">
+              <div><div style="color:var(--text-main);">${a.text}</div>
+                <div class="shift-sub">${esc(new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</div></div>
+              ${a.amount != null ? `<strong style="white-space:nowrap; color:${eventColor(a.kind)};">${a.amount < 0 ? '-' : ''}${money(Math.abs(a.amount))}</strong>` : ''}
+            </div>`).join('') : '<p class="shift-empty">None recorded.</p>'}
+        </div>
       </div>
-      ${orders.length >= 300 ? '<p style="font-size:0.75rem; color:var(--text-muted); margin:-8px 0 14px;">Showing the latest 300 receipts.</p>' : ''}
-
-      <h4 style="margin:0 0 8px; font-size:0.9rem;">Cash movements &amp; removed items (${events.length})</h4>
-      <div style="max-height:200px; overflow-y:auto; border:1px solid var(--border-subtle); border-radius:6px;">
-        ${events.length ? events.map((a) => `
-          <div style="display:flex; justify-content:space-between; gap:10px; padding:8px 10px; border-bottom:1px solid var(--border-subtle); font-size:0.82rem;">
-            <div>
-              <div>${a.text}</div>
-              <div style="font-size:0.72rem; color:var(--text-muted);">${esc(new Date(a.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</div>
-            </div>
-            ${a.amount != null ? `<div style="white-space:nowrap; font-weight:700; color:${eventColor(a.kind)};">${a.amount < 0 ? '-' : ''}${money(Math.abs(a.amount))}</div>` : ''}
-          </div>`).join('') : '<p style="padding:14px; color:var(--text-muted); margin:0;">None recorded.</p>'}
-      </div>`,
-  });
-
-  // receipt rows open the shared receipt viewer (PDF, print, email) with a way back to this shift
-  document.querySelectorAll('.sd-receipt-view').forEach((btn) => {
-    btn.onclick = () => openReceiptFromShift(btn.dataset.receiptId, id, opts);
-  });
-  const closeBtn = document.getElementById('sd-close-shift');
-  if (closeBtn) closeBtn.onclick = () => openCloseShift(id, { onDone: opts.onChanged });
+    </div>`;
 }
 
-// The receipt viewer replaces the open modal, so add a "Back to shift" button on top of it.
-async function openReceiptFromShift(orderId, shiftId, opts) {
-  await openReceiptDetail(orderId);
-  const anchor = document.getElementById('btn-single-pdf');
-  const root = anchor?.parentElement?.parentElement;
-  if (!root) return;
-  const back = document.createElement('button');
-  back.type = 'button';
-  back.className = 'btn btn-outline btn-sm';
-  back.style.marginBottom = '10px';
-  back.textContent = '\u2190 Back to shift';
-  back.onclick = () => openShiftDetail(shiftId, opts);
-  root.insertBefore(back, root.firstChild);
+async function mountShiftDetail(container, id) {
+  const titleEl = document.getElementById('current-view-title');
+  if (titleEl) titleEl.textContent = 'Shift details';
+  let alive = true;
+  const seed = state.rows?.find((r) => r.id === id) || null;
+
+  function paint(bundle) {
+    if (!alive) return;
+    if (!bundle && !seed) { container.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading shift...</p>'; return; }
+    container.innerHTML = `<div class="shift-page">${shiftPageHtml(bundle, seed)}</div>`;
+    if (window.lucide) window.lucide.createIcons({ root: container });
+
+    container.querySelector('#shift-back').onclick = () => { window.location.hash = '#shifts'; };
+    container.querySelector('#shift-refresh').onclick = () => load(true);
+    const closeBtn = container.querySelector('#shift-close');
+    if (closeBtn) {
+      closeBtn.onclick = () => openCloseShift(id, {
+        onDone: () => { bundleCache.delete(id); state.rows = null; load(true); },
+      });
+    }
+    container.querySelectorAll('.shift-receipt').forEach((el) => {
+      el.onclick = () => openReceiptDetail(el.dataset.receiptId);   // the receipt opens over this page
+    });
+  }
+
+  async function load(force = false) {
+    try {
+      const bundle = await loadShiftBundle(id, { force });
+      paint(bundle);
+    } catch (err) {
+      if (!alive) return;
+      console.error('[Shifts] Could not open shift detail:', err);
+      Toast.error(err.message || 'Could not load this shift.');
+      if (!seed) container.innerHTML = `<div class="chart-box" style="padding:24px;"><p>${esc(err.message || 'Could not load this shift.')}</p><button class="btn btn-outline" onclick="window.location.hash='#shifts'">Back to Shifts</button></div>`;
+    }
+  }
+
+  const cached = bundleCache.get(id);
+  paint(cached ? cached.data : null);   // instant: from memory, or from the list row
+  load(false);                           // fresh data fills in behind it (not awaited: the page is already up)
+  return () => { alive = false; };
 }
 
 // ====================================================================== close (manager / admin)
@@ -484,18 +555,29 @@ export function openStartCloseModal(opts = {}) {
 }
 
 // ====================================================================== standalone page
-export async function mount(container) {
-  const today = new Date();
-  let range = { from: ymd(today), to: ymd(today) };   // default: today only
-  let status = 'all';
+// Remembers the list, its period and status, so coming back from a shift is instant.
+const state = { rows: null, key: '', range: null, label: 'Today', status: 'all' };
+
+export async function mount(container, _tab, query) {
+  const id = query?.get('id');
+  if (id) return mountShiftDetail(container, id);
+  return mountList(container);
+}
+
+async function mountList(container) {
+  const today = ymd(new Date());
+  let range = state.range || { from: today, to: today };   // default: today only
+  let status = state.status || 'all';
   let rows = [];
+  let alive = true;
+  let seq = 0;
 
   container.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; flex-wrap:wrap; gap:12px;">
       <div style="display:flex; align-items:center; gap:12px;">
         <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Shift Management</h3>
         <span class="badge badge-teal" id="shift-count-badge">0 shifts</span>
-        <span style="font-size:0.8rem; color:var(--text-muted);">Showing: <strong id="shift-range-label">Today</strong></span>
+        <span style="font-size:0.8rem; color:var(--text-muted);">Showing: <strong id="shift-range-label">${esc(state.label)}</strong></span>
       </div>
       <div style="display:flex; gap:8px;">
         <button class="btn btn-teal-primary" id="btn-start-close-shift">Start / Close Shift</button>
@@ -521,6 +603,7 @@ export async function mount(container) {
   `;
 
   const tableArea = container.querySelector('#shifts-table-content');
+  container.querySelector('#shift-status').value = status;
 
   function renderSummary() {
     const closed = rows.filter((r) => r.status === 'closed');
@@ -542,16 +625,24 @@ export async function mount(container) {
       card('Cash difference (closed)', `${variance > 0 ? '+' : ''}${money(variance)} ${cur}`, variance < 0 ? 'var(--color-danger)' : variance > 0 ? 'var(--teal-600)' : '');
   }
 
-  async function load() {
-    await renderShiftsPanel(tableArea, {
-      from: range.from, to: range.to, status,
-      onRows: (r) => {
-        rows = r;
-        const badge = container.querySelector('#shift-count-badge');
-        if (badge) badge.textContent = `${r.length} shift${r.length === 1 ? '' : 's'}`;
-        renderSummary();
-      },
-    });
+  const keyNow = () => `${range.from}|${range.to}|${status}|${globalState.activeShopId}`;
+
+  function paint(list) {
+    rows = list;
+    const badge = container.querySelector('#shift-count-badge');
+    if (badge) badge.textContent = `${list.length} shift${list.length === 1 ? '' : 's'}`;
+    renderSummary();
+    renderShiftsTable(tableArea, list);
+  }
+
+  async function load({ quiet = false } = {}) {
+    const mine = ++seq;
+    if (!quiet) tableArea.innerHTML = '<p style="padding:24px; color:var(--text-muted);">Loading shifts...</p>';
+    const { rows: fresh, error } = await fetchShifts({ from: range.from, to: range.to, status });
+    if (!alive || mine !== seq) return;
+    if (error) { tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+    state.rows = fresh; state.key = keyNow();
+    paint(fresh);
   }
 
   function exportCsv() {
@@ -570,20 +661,30 @@ export async function mount(container) {
     URL.revokeObjectURL(a.href);
   }
 
+  bindTable(tableArea, () => load({ quiet: true }));
+
   mountDateRangeFilter(container.querySelector('#shift-daterange'), {
     initial: { start: range.from, end: range.to },
     onChange: (r) => {
       range = { from: r.start, to: r.end };
+      state.range = range;
+      state.label = r.label;
       const lbl = container.querySelector('#shift-range-label');
       if (lbl) lbl.textContent = r.label;
       load();
     },
   });
-  container.querySelector('#shift-status').onchange = (e) => { status = e.target.value; load(); };
-  container.querySelector('#btn-shifts-refresh').onclick = () => load();
+  container.querySelector('#shift-status').onchange = (e) => { status = e.target.value; state.status = status; load(); };
+  container.querySelector('#btn-shifts-refresh').onclick = () => load({ quiet: true });
   container.querySelector('#btn-shifts-export').onclick = exportCsv;
-  container.querySelector('#btn-start-close-shift').onclick = () => openStartCloseModal({ onDone: load });
+  container.querySelector('#btn-start-close-shift').onclick = () => openStartCloseModal({ onDone: () => { state.rows = null; load({ quiet: true }); } });
 
-  await load();
-  return () => {};
+  // coming back from a shift: show the list from memory straight away, refresh quietly behind it
+  if (state.rows && state.key === keyNow()) {
+    paint(state.rows);
+    load({ quiet: true });
+  } else {
+    load();
+  }
+  return () => { alive = false; };
 }

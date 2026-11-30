@@ -3,7 +3,7 @@ import { globalState } from '../state.js';
 import { Toast } from '../components/Toast.js';
 import { hasRight, myRights } from '../components/permissions.js';
 import {
-  RIGHT_GROUPS, POS_RIGHTS, BACKOFFICE_RIGHT_KEYS, POS_RIGHT_KEYS,
+  RIGHT_GROUPS, POS_RIGHTS, POS_MENU_RIGHTS, POS_MENU_KEYS, BACKOFFICE_RIGHT_KEYS, POS_RIGHT_KEYS,
   fetchAccessRoles, expandRights, slugify,
 } from '../components/rights.js';
 
@@ -13,6 +13,7 @@ import {
 //   #access-rights?new=1        create a role   (&back=employees%3Fnew%3D1 returns there afterwards)
 //   #access-rights?edit=<id>    edit a role (system roles open read-only)
 // A role = POS access and/or Back office access + the rights it carries.
+// Every role can be changed except Administrator (it always has everything).
 // ---------------------------------------------------------------------------
 
 const esc = (v) =>
@@ -148,7 +149,8 @@ async function mountForm(container, editId, back) {
     }
   }
 
-  const readOnly = !!role?.is_system || !hasRight('roles.manage');
+  const isAdminRole = role?.base_role === 'admin';
+  const readOnly = isAdminRole || !hasRight('roles.manage');
   const own = myRights();
   const ownAll = own.includes('*');
   const ownExpanded = expandRights(own);
@@ -157,20 +159,23 @@ async function mountForm(container, editId, back) {
   const st = {
     pos: role ? role.pos_access : true,
     back: role ? role.backoffice_access : false,
-    rights: new Set(role ? (role.rights.includes('*') ? [...BACKOFFICE_RIGHT_KEYS, ...POS_RIGHT_KEYS] : expandRights(role.rights)) : []),
+    rights: new Set(role ? (role.rights.includes('*') ? [...BACKOFFICE_RIGHT_KEYS, ...POS_RIGHT_KEYS] : expandRights(role.rights)) : ['pos.sales', 'pos.manage_sales', 'pos.shift']),
   };
+  // a role saved before the POS menu rights existed could open every menu item: show it that way
+  if (role && !role.rights.includes('*') && !role.rights.some((k) => k.startsWith('pos.'))) POS_MENU_KEYS.forEach((k) => st.rights.add(k));
 
   const dis = readOnly ? 'disabled' : '';
 
   container.innerHTML = `
     <form id="role-form" class="form-page" novalidate>
-      ${role?.is_system ? '<div class="notice-bar"><i data-lucide="info"></i><span>System roles cannot be changed. Create a custom role to choose different rights.</span></div>' : ''}
+      ${isAdminRole ? '<div class="notice-bar"><i data-lucide="info"></i><span>The Administrator role always has every right and cannot be changed.</span></div>' : ''}
+      ${role?.is_system && !isAdminRole ? '<div class="notice-bar"><i data-lucide="info"></i><span>This is a built-in role. You can change what it can do; its name stays.</span></div>' : ''}
 
       <div class="form-card">
         <h3>${isEdit ? 'Role' : 'Create role'}</h3>
         <div class="form-group">
           <label>User role</label>
-          <input type="text" id="role-name" maxlength="60" value="${esc(role?.name || '')}" placeholder="e.g. Supervisor" autocomplete="off" ${dis} />
+          <input type="text" id="role-name" maxlength="60" value="${esc(role?.name || '')}" placeholder="e.g. Supervisor" autocomplete="off" ${dis || (role?.is_system ? 'disabled' : '')} />
         </div>
 
         <div class="access-toggle-row">
@@ -200,7 +205,14 @@ async function mountForm(container, editId, back) {
       </div>
 
       <div class="form-card hidden" id="pos-rights-card">
-        <h3>POS rights</h3>
+        <h3>Mobile POS menu</h3>
+        <p class="hint" style="margin-top:-8px; margin-bottom:8px;">Menu items that are not ticked are greyed out in the POS app for this role.</p>
+        ${POS_MENU_RIGHTS.map((r) => `
+          <label class="pos-right-row">
+            <input type="checkbox" data-right="${r.key}" ${st.rights.has(r.key) ? 'checked' : ''} ${dis || (canGrant(r.key) ? '' : 'disabled')} />
+            ${esc(r.label)}
+          </label>`).join('')}
+        <h3 style="margin-top:18px;">POS actions</h3>
         ${POS_RIGHTS.map((r) => `
           <label class="pos-right-row">
             <input type="checkbox" data-right="${r.key}" ${st.rights.has(r.key) ? 'checked' : ''} ${dis || (canGrant(r.key) ? '' : 'disabled')} />
@@ -270,7 +282,7 @@ async function mountForm(container, editId, back) {
     e.preventDefault();
     if (readOnly) return;
 
-    const name = $('#role-name').value.trim();
+    const name = role?.is_system ? role.name : $('#role-name').value.trim();
     if (!name) { Toast.error('Enter a name for the role.'); $('#role-name').focus(); return; }
     if (!st.pos && !st.back) { Toast.error('Turn on POS, Back office or both.'); return; }
 
@@ -280,14 +292,10 @@ async function mountForm(container, editId, back) {
 
     // Security level: people who manage employees work at manager level, everyone else at cashier level
     const baseRole = st.back && rights.includes('employees.manage') ? 'manager' : 'cashier';
-    const payload = {
-      name,
-      role_key: slugify(name),
-      base_role: baseRole,
-      pos_access: st.pos,
-      backoffice_access: st.back,
-      rights,
-    };
+    // a built-in role keeps its name and security level; only what it can do changes
+    const payload = role?.is_system
+      ? { pos_access: st.pos, backoffice_access: st.back, rights }
+      : { name, role_key: slugify(name), base_role: baseRole, pos_access: st.pos, backoffice_access: st.back, rights };
 
     const saveBtn = $('#btn-save');
     saveBtn.disabled = true;
