@@ -743,3 +743,28 @@ body:has(#subnav-flyout:not(.hidden)) .sidebar [data-tooltip]::before {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Computers (mouse + wide screen): the icon menu is always visible, no burger button.
+   Phones and tablets keep the burger menu exactly as before.
+   ========================================================================== */
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .sidebar,
+  .sidebar.collapsed {
+    transform: none;
+  }
+
+  .main-content,
+  .main-content.expanded {
+    margin-left: var(--sidebar-width);
+    width: calc(100vw - var(--sidebar-width));
+  }
+
+  .sidebar.collapsed ~ .subnav-flyout-panel {
+    left: calc(var(--sidebar-width) + 12px);
+  }
+
+  #btn-toggle-sidebar {
+    display: none !important;
+  }
+}
