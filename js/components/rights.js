@@ -26,8 +26,19 @@ export const POS_RIGHTS = [
   { key: 'can_adjust_inventory', label: 'Adjust stock counts' },
 ];
 
+// What the mobile POS menu lets this role open. Items that are not ticked are greyed out in the app.
+export const POS_MENU_RIGHTS = [
+  { key: 'pos.sales', label: 'New Sale' },
+  { key: 'pos.manage_sales', label: 'Manage Sales' },
+  { key: 'pos.products', label: 'Products' },
+  { key: 'pos.inventory', label: 'Inventory' },
+  { key: 'pos.shift', label: 'Shift' },
+  { key: 'pos.settings', label: 'Settings' },
+];
+export const POS_MENU_KEYS = POS_MENU_RIGHTS.map((r) => r.key);
+
 export const BACKOFFICE_RIGHT_KEYS = RIGHT_GROUPS.flatMap((g) => [g.view, g.manage].filter(Boolean));
-export const POS_RIGHT_KEYS = POS_RIGHTS.map((r) => r.key);
+export const POS_RIGHT_KEYS = [...POS_RIGHTS.map((r) => r.key), ...POS_MENU_KEYS];
 
 // Which right opens which page
 const R = (right, hashes) => Object.fromEntries(hashes.map((h) => [h, right]));
@@ -72,8 +83,9 @@ export const TIER_DEFAULT_RIGHTS = {
     'dashboard.view', 'sales.view', 'products.manage', 'inventory.manage', 'customers.manage', 'discounts.manage',
     'employees.manage', 'roles.view', 'settings.view',
     'can_void_receipts', 'can_apply_manual_discounts', 'can_view_cost_prices', 'can_adjust_inventory',
+    'pos.sales', 'pos.manage_sales', 'pos.products', 'pos.inventory', 'pos.shift', 'pos.settings',
   ],
-  cashier: [],
+  cashier: ['pos.sales', 'pos.manage_sales', 'pos.shift'],
   staff: [],
 };
 
