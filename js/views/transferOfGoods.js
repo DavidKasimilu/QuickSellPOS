@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { NIL_UUID } from '../tenant.js';
 
 export async function mount(container) {
@@ -75,6 +76,8 @@ export async function mount(container) {
         { label: 'Created Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
       ],
       data: transfers || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (transfers || []).find((x) => x.id === id); if (item) openTransferDetailsModal(item); },
       onAction: (action, id) => {
         const item = transfers.find((t) => t.id === id);
         if (action === 'edit' && item) openTransferDetailsModal(item);
@@ -249,6 +252,7 @@ export async function mount(container) {
       title: `Transfer details: ${transfer.transfer_number}`,
       content: `
         <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([['Transfer #', transfer.transfer_number], ['Created', fmtDateTime(transfer.created_at)], ['Initiated by', transfer.profiles?.full_name], ['Completed', fmtDateTime(transfer.completed_at)], ['Total units', sum(items, (i) => i.quantity)]])}
           <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
             <span>From: <strong>${transfer.source_shop?.name || 'Source Branch'}</strong></span>
             <span>To: <strong>${transfer.target_shop?.name || 'Target Branch'}</strong></span>

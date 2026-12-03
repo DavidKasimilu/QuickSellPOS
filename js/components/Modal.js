@@ -18,10 +18,10 @@ export const Modal = {
     };
   },
 
-  open({ title, content, onSubmit }) {
+  open({ title, content, onSubmit, onOpen, width = 520 }) {
     this.init();
     this.container.innerHTML = `
-      <div class="auth-card" style="max-width: 520px; width: 100%; position: relative; animation: slideIn 0.2s ease;">
+      <div class="auth-card" style="max-width: ${width}px; width: 100%; position: relative; animation: slideIn 0.2s ease;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 12px;">
           <h3 style="font-size: 1.1rem; font-weight: 700; color: var(--text-main); margin: 0;">${title}</h3>
           <button class="btn-icon" id="modal-close-trigger" title="Close" style="cursor: pointer;">
@@ -46,6 +46,11 @@ export const Modal = {
     }
 
     this.container.classList.remove('hidden');
+
+    // Let the caller wire up its own buttons/inputs once the markup is in the DOM
+    if (onOpen) {
+      try { onOpen(); } catch (e) { console.error('Modal onOpen failed', e); }
+    }
 
     // Automatically handle form submissions
     if (onSubmit) {

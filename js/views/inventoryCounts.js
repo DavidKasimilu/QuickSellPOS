@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped } from '../tenant.js';
 
 export async function mount(container) {
@@ -71,6 +72,8 @@ export async function mount(container) {
         { label: 'Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
       ],
       data: audits || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (audits || []).find((x) => x.id === id); if (item) openAuditDetailsModal(item); },
       onAction: (action, id) => {
         const item = audits.find((a) => a.id === id);
         if (action === 'edit' && item) openAuditDetailsModal(item);
@@ -270,6 +273,7 @@ export async function mount(container) {
       title: `Audit Summary: ${audit.audit_number}`,
       content: `
         <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([['Count #', audit.audit_number], ['Date', fmtDateTime(audit.completed_at || audit.created_at)], ['Counted by', audit.profiles?.full_name], ['Items counted', (items || []).length], ['Items with variance', (items || []).filter((i) => Number(i.discrepancy) !== 0).length]])}
           <div style="font-size:0.875rem;">Remarks: <strong>${audit.notes || 'N/A'}</strong></div>
 
           <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">

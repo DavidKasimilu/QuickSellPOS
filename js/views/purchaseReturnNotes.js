@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
 export async function mount(container) {
@@ -73,6 +74,8 @@ export async function mount(container) {
         { label: 'Created Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
       ],
       data: prns || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (prns || []).find((x) => x.id === id); if (item) openPRNDetailsModal(item); },
       onAction: (action, id) => {
         const item = prns.find((p) => p.id === id);
         if (action === 'edit' && item) openPRNDetailsModal(item);
@@ -267,6 +270,7 @@ export async function mount(container) {
       title: `Purchase Return Note: ${prn.prn_number}`,
       content: `
         <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([['PRN #', prn.prn_number], ['Created', fmtDateTime(prn.created_at)], ['Issued by', prn.profiles?.full_name], ['Dispatched', fmtDateTime(prn.dispatched_at)], ['Total refund value', `${sum(items, (i) => i.quantity * i.unit_cost).toLocaleString()} ${currency}`]])}
           <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
             <span>Supplier: <strong>${prn.suppliers?.name || 'Supplier'}</strong></span>
             <span>Reason: <strong>${prn.return_reason || 'N/A'}</strong></span>

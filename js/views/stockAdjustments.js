@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
 import { scoped } from '../tenant.js';
 
 export async function mount(container) {
@@ -79,12 +80,41 @@ export async function mount(container) {
         { label: 'Date', key: 'created_at', render: (d) => new Date(d).toLocaleString() },
       ],
       data: adjustments || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (adjustments || []).find((x) => x.id === id); if (item) openAdjustmentDetailsModal(item); },
       onAction: (action, id) => {
-        if (action === 'delete') deleteStockAdjustment(id);
+        const item = (adjustments || []).find((x) => x.id === id);
+        if (action === 'edit' && item) openAdjustmentDetailsModal(item);
       },
     });
 
     if (window.lucide) window.lucide.createIcons({ root: container });
+  }
+
+  // Read-only detail view of one adjustment record
+  function openAdjustmentDetailsModal(adj) {
+    const delta = Number(adj.quantity_delta || 0);
+    const color = delta >= 0 ? 'var(--teal-600)' : 'var(--color-danger)';
+    Modal.open({
+      title: `Stock Adjustment: ${adj.products?.name || 'Product'}`,
+      content: `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([
+            ['Product', adj.products?.name],
+            ['Barcode', adj.products?.barcode],
+            ['Type', (adj.adjustment_type || '').toUpperCase()],
+            ['Date', fmtDateTime(adj.created_at)],
+            ['Adjusted by', adj.profiles?.full_name],
+          ])}
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.9rem;">
+            <span>Quantity change</span>
+            <strong style="font-size:1.25rem; color:${color};">${delta > 0 ? '+' + delta : delta}</strong>
+          </div>
+          <div style="font-size:0.875rem;"><span style="color:var(--text-muted);">Reason / remarks</span><br /><strong>${String(adj.reason || 'Manual Adjustment').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</strong></div>
+        </div>
+      `,
+      onSubmit: () => {},
+    });
   }
 
   // Delete Stock Adjustment Record

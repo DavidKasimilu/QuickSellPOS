@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
 export async function mount(container) {
@@ -63,6 +64,8 @@ export async function mount(container) {
         { label: 'Received Date', key: 'received_at', render: (d) => new Date(d).toLocaleString() },
       ],
       data: grns || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (grns || []).find((x) => x.id === id); if (item) openGRNDetailsModal(item); },
       onAction: (action, id) => {
         const item = grns.find((g) => g.id === id);
         if (action === 'edit' && item) openGRNDetailsModal(item);
@@ -267,6 +270,7 @@ export async function mount(container) {
       title: `Goods Received Note: ${grn.grn_number}`,
       content: `
         <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([['GRN #', grn.grn_number], ['Received', fmtDateTime(grn.received_at)], ['Received by', grn.profiles?.full_name], ['Purchase order', grn.purchase_orders?.po_number], ['Notes', grn.notes], ['Total cost', `${sum(items, (i) => i.quantity_received * i.unit_cost).toLocaleString()} ${currency}`]])}
           <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
             <span>Supplier: <strong>${grn.suppliers?.name || 'Supplier'}</strong></span>
             <span>Delivery Note #: <strong>${grn.delivery_note_no || 'N/A'}</strong></span>

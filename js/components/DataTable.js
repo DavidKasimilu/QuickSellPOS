@@ -1,4 +1,4 @@
-export function renderDataTable({ targetId, columns, data = [], onAction, actionLabel = 'Edit' }) {
+export function renderDataTable({ targetId, columns, data = [], onAction, onRowClick, actionLabel = 'Edit' }) {
   const container = document.getElementById(targetId);
   if (!container) return;
 
@@ -32,13 +32,15 @@ export function renderDataTable({ targetId, columns, data = [], onAction, action
 
       const actionBtn = onAction
         ? `<td style="text-align: right;">
-            <button class="btn btn-outline btn-sm" data-row-id="${row.id}" data-action="manage">
+            <button class="btn btn-outline btn-sm" data-row-id="${row.id}" data-action="edit">
               ${actionLabel}
             </button>
            </td>`
         : '';
 
-      return `<tr>${cells}${actionBtn}</tr>`;
+      return onRowClick
+        ? `<tr class="row-clickable" data-row-id="${row.id}" tabindex="0">${cells}${actionBtn}</tr>`
+        : `<tr>${cells}${actionBtn}</tr>`;
     })
     .join('');
 
@@ -58,6 +60,18 @@ export function renderDataTable({ targetId, columns, data = [], onAction, action
       btn.onclick = () => {
         onAction(btn.dataset.action, btn.dataset.rowId);
       };
+    });
+  }
+
+  // Tap/click anywhere on a row (except its own buttons/links/inputs) to open the record
+  if (onRowClick) {
+    container.querySelectorAll('tr[data-row-id]').forEach((tr) => {
+      const open = (e) => {
+        if (e.target.closest('button, a, input, select, textarea, label')) return;
+        onRowClick(tr.dataset.rowId);
+      };
+      tr.onclick = open;
+      tr.onkeydown = (e) => { if (e.key === 'Enter') open(e); };
     });
   }
 

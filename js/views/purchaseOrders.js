@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
 export async function mount(container) {
@@ -77,6 +78,8 @@ export async function mount(container) {
         { label: 'Order Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
       ],
       data: pos || [],
+      actionLabel: 'View',
+      onRowClick: (id) => { const item = (pos || []).find((x) => x.id === id); if (item) openPOItemsModal(item); },
       onAction: (action, id) => {
         const item = pos.find((p) => p.id === id);
         if (action === 'edit' && item) openPOItemsModal(item);
@@ -256,6 +259,7 @@ export async function mount(container) {
       title: `Purchase Order details: ${po.po_number}`,
       content: `
         <div style="display:flex; flex-direction:column; gap:12px;">
+          ${docMeta([['PO #', po.po_number], ['Created', fmtDateTime(po.created_at)], ['Created by', po.profiles?.full_name], ['Expected', po.expected_date ? new Date(po.expected_date).toLocaleDateString() : ''], ['Notes', po.notes]])}
           <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
             <span>Supplier: <strong>${po.suppliers?.name || 'Supplier'}</strong></span>
             <span>Status: <strong style="text-transform:uppercase;">${po.status}</strong></span>
