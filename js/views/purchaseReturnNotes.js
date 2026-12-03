@@ -63,7 +63,7 @@ export async function mount(container) {
           render: (st) => {
             const status = (st || 'draft').toLowerCase();
             let badgeClass = 'badge';
-            if (status === 'dispatched' || status === 'completed') badgeClass = 'badge badge-teal';
+            if (status === 'dispatched' || status === 'credited' || status === 'completed') badgeClass = 'badge badge-teal';
             else if (status === 'cancelled') badgeClass = 'badge text-danger';
             return `<span class="${badgeClass}">${status.toUpperCase()}</span>`;
           } 
@@ -289,7 +289,7 @@ export async function mount(container) {
             <select id="prn-status-update" class="form-select-sm">
               <option value="draft" ${prn.status === 'draft' ? 'selected' : ''}>Draft</option>
               <option value="dispatched" ${prn.status === 'dispatched' ? 'selected' : ''}>Dispatched</option>
-              <option value="completed" ${prn.status === 'completed' ? 'selected' : ''}>Completed</option>
+              <option value="credited" ${prn.status === 'credited' ? 'selected' : ''}>Credited</option>
               <option value="cancelled" ${prn.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
             </select>
           </div>

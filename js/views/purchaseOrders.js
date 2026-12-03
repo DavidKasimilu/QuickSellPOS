@@ -278,7 +278,7 @@ export async function mount(container) {
             
             <select id="po-status-update" class="form-select-sm">
               <option value="draft" ${po.status === 'draft' ? 'selected' : ''}>Draft</option>
-              <option value="pending" ${po.status === 'pending' ? 'selected' : ''}>Pending</option>
+              <option value="ordered" ${po.status === 'ordered' ? 'selected' : ''}>Ordered</option>
               <option value="received" ${po.status === 'received' ? 'selected' : ''}>Received</option>
               <option value="cancelled" ${po.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
             </select>

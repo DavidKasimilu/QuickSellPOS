@@ -131,10 +131,10 @@ export async function mount(container) {
             <div class="form-group" style="flex:1;">
               <label>Adjustment Type</label>
               <select name="adjustment_type" id="sa-type-select" required>
-                <option value="Addition">Addition (+) Stock Received / Found</option>
-                <option value="Deduction">Deduction (-) Stock Discrepancy</option>
-                <option value="Damage">Damage (-) Broken / Expired Goods</option>
-                <option value="Loss">Loss / Theft (-)</option>
+                <option value="addition">Addition (+) Stock Received / Found</option>
+                <option value="deduction">Deduction (-) Stock Discrepancy</option>
+                <option value="damage">Damage (-) Broken / Expired Goods</option>
+                <option value="loss">Loss / Theft (-)</option>
               </select>
             </div>
             <div class="form-group" style="flex:1;">
@@ -180,7 +180,7 @@ export async function mount(container) {
         const rawQty = parseFloat(fd.quantity_val) || 0;
 
         // Determine + or - sign for quantity delta
-        const isNegative = adjType === 'Deduction' || adjType === 'Damage' || adjType === 'Loss';
+        const isNegative = adjType === 'deduction' || adjType === 'damage' || adjType === 'loss';
         const qtyDelta = isNegative ? -Math.abs(rawQty) : Math.abs(rawQty);
 
         const saPayload = {
