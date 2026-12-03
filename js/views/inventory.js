@@ -349,7 +349,7 @@ export async function mount(container) {
             <div class="form-row" style="display:flex; gap:12px;">
               <div class="form-group" style="flex:1;">
                 <label>Batch / Lot #</label>
-                <input type="text" name="batch_number" required value="BATCH-${Date.now().toString().slice(-5)}" />
+                <input type="text" name="batch_number" required value="BATCH-${docStamp()}" />
               </div>
               <div class="form-group" style="flex:1;">
                 <label>Quantity Received</label>
@@ -432,7 +432,7 @@ export async function mount(container) {
       return;
     }
 
-    const auditNum = `STK-${Date.now().toString().slice(-6)}`;
+    const auditNum = `STK-${docStamp()}`;
     const itemsRows = stockItems.map((item, idx) => `
       <tr style="border-bottom:1px solid var(--border-subtle);">
         <td style="padding:8px 0;">
@@ -670,7 +670,7 @@ export async function mount(container) {
     const prodOpts = (prods || []).map((p) => `<option value="${p.id}" data-cost="${p.cost_price || 0}">${p.name}</option>`).join('');
     const suppOpts = (supps || []).map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
 
-    const poNumber = `PO-${Date.now().toString().slice(-6)}`;
+    const poNumber = `PO-${docStamp()}`;
 
     Modal.open({
       title: `Create Purchase Order (${poNumber})`,
@@ -711,7 +711,7 @@ export async function mount(container) {
           supplier_id: fd.supplier_id || null,
           po_number: fd.po_number,
           total_amount: totalAmount,
-          status: 'pending',
+          status: 'ordered',
           created_at: new Date().toISOString(),
         }]);
 
@@ -778,7 +778,7 @@ export async function mount(container) {
     const prodOpts = (prods || []).map((p) => `<option value="${p.id}">${p.name}</option>`).join('');
     const suppOpts = (supps || []).map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
 
-    const grnNumber = `GRN-${Date.now().toString().slice(-6)}`;
+    const grnNumber = `GRN-${docStamp()}`;
 
     Modal.open({
       title: `Receive Goods & Inward Stock (${grnNumber})`,
@@ -892,7 +892,7 @@ export async function mount(container) {
     const prodOpts = (invItems || []).map((i) => `<option value="${i.product_id}" data-max="${i.quantity_on_hand}">${i.products?.name} (Available: ${i.quantity_on_hand})</option>`).join('');
     const suppOpts = (supps || []).map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
 
-    const prnNumber = `PRN-${Date.now().toString().slice(-6)}`;
+    const prnNumber = `PRN-${docStamp()}`;
 
     Modal.open({
       title: `Return Stock to Vendor (${prnNumber})`,
@@ -1025,4 +1025,10 @@ export async function mount(container) {
   return () => {
     unsubs.forEach((unsub) => unsub && unsub());
   };
+}
+// Collision-proof document number part: YYMMDD-HHMMSS + 2 random chars (e.g. 261203-1430557K)
+function docStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${String(d.getFullYear()).slice(2)}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${Math.random().toString(36).slice(2, 4).toUpperCase()}`;
 }
