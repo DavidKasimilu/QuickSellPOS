@@ -1,4 +1,5 @@
 import { mountDateRangeFilter } from './DateRangeFilter.js';
+import { Toast } from './Toast.js';
 // Shared building blocks for full-page documents (GRN, PRN, PO, Transfers, ...):
 // back-arrow header, list toolbar with filters, pager, print helper.
 export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -127,4 +128,17 @@ export function printDocument(title, bodyHtml) {
   w.document.close();
   w.focus();
   setTimeout(() => w.print(), 250);
+}
+
+// map: { dbStatus: ['Label', 'css-class'] }
+export const statusBadge = (map, s) => { const [l, c] = map[s] || [s, 'draft']; return `<span class="doc-status ${c}">${esc(l)}</span>`; };
+
+// Runs a database action from a button: disables it, shows the error or success, then calls after().
+export async function runAction(btn, fn, okMsg, after) {
+  btn.disabled = true;
+  const { error } = await fn();
+  if (error) { btn.disabled = false; Toast.error(error.message); return false; }
+  Toast.success(okMsg);
+  if (after) await after();
+  return true;
 }

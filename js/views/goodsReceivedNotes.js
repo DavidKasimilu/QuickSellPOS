@@ -107,7 +107,7 @@ export async function mount(container, activeTab, queryParams) {
     container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
     const [{ data: suppliers }, { data: pos }, { data: products }, { data: inv }, grnNumber] = await Promise.all([
       supabase.from('suppliers').select('id, name').eq('shop_id', shopId).order('name'),
-      supabase.from('purchase_orders').select('id, po_number, supplier_id').eq('shop_id', shopId).order('created_at', { ascending: false }).limit(200),
+      supabase.from('purchase_orders').select('id, po_number, supplier_id').eq('shop_id', shopId).eq('status', 'ordered').order('created_at', { ascending: false }).limit(200),
       supabase.from('products').select('id, name, sku, barcode, cost_price, retail_price').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
       supabase.from('inventory').select('product_id, quantity_on_hand').eq('shop_id', shopId).limit(10000),
       peekDocNumber(globalState.activeShopId, 'GRN'),
@@ -150,11 +150,30 @@ export async function mount(container, activeTab, queryParams) {
     container.querySelector('#foot-totals').innerHTML = 'No items yet';
     grid.focusSearch();
 
-    // choosing a PO fills the supplier
-    container.querySelector('#f-po').onchange = (e) => {
-      const sup = e.target.selectedOptions[0]?.dataset.sup;
-      if (sup) container.querySelector('#f-supplier').value = sup;
+    // choosing a PO fills the supplier and the items still outstanding (ordered minus already received)
+    async function fillFromPO(poId) {
+      const opt = container.querySelector(`#f-po option[value="${poId}"]`);
+      if (opt?.dataset.sup) container.querySelector('#f-supplier').value = opt.dataset.sup;
+      const { data: pitems } = await supabase.from('purchase_order_items')
+        .select('product_id, quantity_ordered, quantity_received, unit_cost').eq('po_id', poId);
+      const lines = (pitems || []).map((i) => ({ product_id: i.product_id, qty: Number(i.quantity_ordered) - Number(i.quantity_received || 0), cost: i.unit_cost }))
+        .filter((l) => l.qty > 0);
+      const skipped = grid.setLines(lines);
+      if (!lines.length) Toast.error('Everything on this purchase order has already been received.');
+      else Toast.success('Items filled in from the purchase order. Change the quantities to what actually arrived.');
+      if (skipped) Toast.error(`${skipped} item(s) on the PO could not be added (inactive or removed products).`);
+    }
+    container.querySelector('#f-po').onchange = async (e) => {
+      const v = e.target.value;
+      if (!v) return;
+      if (grid.hasLines() && !confirm('Replace the current items with the outstanding items of this purchase order?')) { e.target.value = ''; return; }
+      await fillFromPO(v);
     };
+    const presetPO = queryParams?.get('po');
+    if (presetPO && container.querySelector(`#f-po option[value="${presetPO}"]`)) {
+      container.querySelector('#f-po').value = presetPO;
+      await fillFromPO(presetPO);
+    }
     // leaving with unsaved lines asks first
     const guard = (e) => { if (grid.isDirty() && !confirm('Discard this GRN? Nothing has been saved yet.')) e.preventDefault(); };
     container.querySelector('#doc-back-link').addEventListener('click', guard);

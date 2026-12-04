@@ -12,6 +12,7 @@ export function createLineGrid({
 }) {
   ensureDocStyles();
   const lines = []; // { product, qty, cost }
+  let limit = limitToOnHand;
   const byId = new Map(products.map((p) => [p.id, p]));
   const canCreate = allowNewProduct && hasRight('products.manage');
   const stock = (p) => Number(onHand.get(p.id) ?? 0);
@@ -123,7 +124,7 @@ export function createLineGrid({
   }
 
   function rowBad(l) {
-    return !(Number(l.qty) > 0) || (showCost && !(Number(l.cost) >= 0)) || (limitToOnHand && Number(l.qty) > stock(l.product));
+    return !(Number(l.qty) > 0) || (showCost && !(Number(l.cost) >= 0)) || (limit && Number(l.qty) > stock(l.product));
   }
 
   function renderLines() {
@@ -224,11 +225,22 @@ export function createLineGrid({
       lines.forEach((l) => {
         if (!(Number(l.qty) > 0)) errs.push(`${l.product.name}: quantity must be greater than zero.`);
         if (showCost && !(Number(l.cost) >= 0)) errs.push(`${l.product.name}: enter a valid cost.`);
-        if (limitToOnHand && Number(l.qty) > stock(l.product)) errs.push(`${l.product.name}: only ${qtyFmt(stock(l.product))} in stock.`);
+        if (limit && Number(l.qty) > stock(l.product)) errs.push(`${l.product.name}: only ${qtyFmt(stock(l.product))} in stock.`);
       });
       return errs;
     },
     focusSearch: () => search.focus(),
+    // replace all lines, e.g. from a purchase order; returns how many could not be added (unknown product)
+    setLines(arr) {
+      lines.length = 0;
+      (arr || []).forEach((a) => {
+        const p = byId.get(a.product_id);
+        if (p) lines.push({ product: p, qty: Number(a.qty), cost: Number(a.cost ?? p.cost_price ?? 0) });
+      });
+      renderLines(); onChange(api.getLines());
+      return (arr || []).filter((a) => !byId.has(a.product_id)).length;
+    },
+    setLimit(v) { limit = !!v; renderLines(); },
   };
   renderLines();
   return api;

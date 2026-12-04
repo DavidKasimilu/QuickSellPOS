@@ -1,321 +1,210 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { peekDocNumber } from '../docNumbers.js';
-import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
+import {
+  esc, money, qtyFmt, ensureDocStyles, docHeader, listToolbar, pager, printDocument, dayStartISO, dayEndISO, statusBadge, runAction,
+} from '../components/DocPage.js';
+import { createLineGrid } from '../components/LineGrid.js';
 
-export async function mount(container) {
-  const currency = globalState.preferences?.currency || 'KES';
-  let unsubs = [];
+const BASE = '#purchase-orders';
+const PAGE_SIZE = 25;
+const ST = { draft: ['Draft', 'draft'], ordered: ['Ordered', 'transit'], received: ['Received', 'posted'], cancelled: ['Cancelled', 'cancelled'] };
+const badge = (s) => statusBadge(ST, s);
 
-  container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Purchase Orders (PO)</h3>
-        <span class="badge badge-teal" id="po-count-badge">0 orders</span>
+export async function mount(container, activeTab, queryParams) {
+  ensureDocStyles();
+  const view = queryParams?.get('view') || 'list';
+  const id = queryParams?.get('id');
+  const cleanups = [];
+  const icons = () => window.lucide && window.lucide.createIcons();
+  const canManage = hasRight('inventory.manage');
+
+  // =========================== LIST ===========================
+  async function renderList() {
+    container.innerHTML = `
+      <div class="doc-head">
+        <h3 class="doc-title">Purchase Orders <span class="badge badge-teal" id="po-count">0</span></h3>
+        <div class="doc-actions">${canManage ? `<a class="btn btn-teal-primary" href="${BASE}?view=new"><i data-lucide="plus-circle" style="width:16px;height:16px;margin-right:6px;"></i> New purchase order</a>` : ''}</div>
       </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-create-po">
-          <i data-lucide="plus-circle" style="width:16px; height:16px; margin-right:6px;"></i> Create Purchase Order
-        </button>
-      </div>
-    </div>
-
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="po-table-content"></div>
-    </div>
-  `;
-
-  document.getElementById('btn-create-po').onclick = () => openPurchaseOrderModal();
-
-  async function loadPurchaseOrders() {
-    const tableArea = document.getElementById('po-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading purchase orders...</p>`;
-
-    let query = supabase
-      .from('purchase_orders')
-      .select('*, suppliers(name), profiles(full_name)')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: pos, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('po-count-badge');
-    if (countBadge) countBadge.textContent = `${pos?.length || 0} orders`;
-
-    renderDataTable({
-      targetId: 'po-table-content',
-      columns: [
-        { label: 'PO Reference', key: 'po_number', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Supplier', key: 'suppliers', render: (sup) => sup?.name || 'General Supplier' },
-        { 
-          label: 'Status', 
-          key: 'status', 
-          render: (st) => {
-            const status = (st || 'draft').toLowerCase();
-            let badgeClass = 'badge';
-            if (status === 'received' || status === 'completed') badgeClass = 'badge badge-teal';
-            else if (status === 'cancelled') badgeClass = 'badge text-danger';
-            return `<span class="${badgeClass}">${status.toUpperCase()}</span>`;
-          } 
-        },
-        { 
-          label: 'Total Amount', 
-          key: 'total_amount', 
-          render: (v) => `<strong>${Number(v || 0).toLocaleString()} ${currency}</strong>` 
-        },
-        { label: 'Created By', key: 'profiles', render: (p) => p?.full_name || 'System' },
-        { label: 'Order Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
+      <div class="chart-box" style="padding:0;">
+        <div id="po-toolbar"></div><div style="overflow-x:auto;"><div id="po-table"></div></div><div id="po-pager"></div>
+      </div>`;
+    icons();
+    const { data: suppliers } = await supabase.from('suppliers').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).order('name');
+    let page = 0;
+    const tb = listToolbar(container.querySelector('#po-toolbar'), {
+      searchPlaceholder: 'PO number',
+      selects: [
+        { key: 'supplier', label: 'Supplier', options: [['', 'All suppliers'], ...(suppliers || []).map((s) => [s.id, s.name])] },
+        { key: 'status', label: 'Status', options: [['', 'All'], ['draft', 'Draft'], ['ordered', 'Ordered'], ['received', 'Received'], ['cancelled', 'Cancelled']] },
       ],
-      data: pos || [],
-      actionLabel: 'View',
-      onRowClick: (id) => { const item = (pos || []).find((x) => x.id === id); if (item) openPOItemsModal(item); },
-      onAction: (action, id) => {
-        const item = pos.find((p) => p.id === id);
-        if (action === 'edit' && item) openPOItemsModal(item);
-        else if (action === 'delete' && item) deletePurchaseOrder(item.id);
-      },
+      onChange: () => { page = 0; load(); },
     });
+    cleanups.push(() => tb.destroy());
 
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Delete Purchase Order
-  async function deletePurchaseOrder(poId) {
-    if (!confirm('Are you sure you want to delete this purchase order?')) return;
-
-    // Delete PO items first
-    await supabase.from('purchase_order_items').delete().eq('po_id', poId);
-    
-    const { error } = await supabase.from('purchase_orders').delete().eq('id', poId);
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success('Purchase order deleted.');
-      await loadPurchaseOrders();
+    async function load() {
+      const f = tb.getValues();
+      const tableEl = container.querySelector('#po-table');
+      tableEl.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+      let q = supabase.from('purchase_orders').select('*, suppliers(name), profiles(full_name)', { count: 'exact' }).order('created_at', { ascending: false });
+      q = scoped(q);
+      if (f.search) { const s = f.search.replace(/[%,()*]/g, ' ').trim(); if (s) q = q.ilike('po_number', `%${s}%`); }
+      if (f.supplier) q = q.eq('supplier_id', f.supplier);
+      if (f.status) q = q.eq('status', f.status);
+      if (f.from) q = q.gte('created_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('created_at', dayEndISO(f.to));
+      q = q.range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px;color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+      const prog = {};
+      if (rows?.length) {
+        const { data: its } = await supabase.from('purchase_order_items').select('po_id, quantity_ordered, quantity_received').in('po_id', rows.map((r) => r.id));
+        (its || []).forEach((i) => { const p = (prog[i.po_id] ||= { o: 0, r: 0 }); p.o += Number(i.quantity_ordered); p.r += Number(i.quantity_received || 0); });
+      }
+      container.querySelector('#po-count').textContent = count ?? 0;
+      const open = (rid) => { window.location.hash = `${BASE}?view=detail&id=${rid}`; };
+      renderDataTable({
+        targetId: 'po-table',
+        columns: [
+          { label: 'PO #', key: 'po_number', render: (v) => `<strong>${esc(v)}</strong>` },
+          { label: 'Created', key: 'created_at', render: (d) => fmtDateTime(d) },
+          { label: 'Supplier', key: 'suppliers', render: (s) => esc(s?.name || '-') },
+          { label: 'Expected', key: 'expected_date', render: (d) => (d ? new Date(`${d}T00:00:00`).toLocaleDateString() : '-') },
+          { label: 'Received', key: 'id', render: (rid) => (prog[rid] ? `${qtyFmt(prog[rid].r)} / ${qtyFmt(prog[rid].o)}` : '-') },
+          { label: 'Total', key: 'total_amount', align: 'right', render: (v) => money(v) },
+          { label: 'Status', key: 'status', render: (s) => badge(s) },
+        ],
+        data: rows || [], actionLabel: 'View', onRowClick: open, onAction: (a, rid) => open(rid),
+      });
+      pager(container.querySelector('#po-pager'), { page, pageSize: PAGE_SIZE, total: count || 0, onPage: (p) => { page = p; load(); } });
     }
+    await load();
   }
 
-  // Create PO Modal
-  async function openPurchaseOrderModal() {
-    const [{ data: suppliers }, { data: products }] = await Promise.all([
-      supabase.from('suppliers').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).order('name'),
-      supabase.from('products').select('id, name, cost_price').eq('shop_id', globalState.activeShopId || NIL_UUID).eq('is_active', true).order('name')
+  // =========================== NEW ===========================
+  async function renderEditor() {
+    if (!canManage) { window.location.hash = BASE; return; }
+    const shopId = globalState.activeShopId || NIL_UUID;
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const [{ data: suppliers }, { data: products }, { data: inv }, number] = await Promise.all([
+      supabase.from('suppliers').select('id, name').eq('shop_id', shopId).order('name'),
+      supabase.from('products').select('id, name, sku, barcode, cost_price, retail_price').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
+      supabase.from('inventory').select('product_id, quantity_on_hand').eq('shop_id', shopId).limit(10000),
+      peekDocNumber(globalState.activeShopId, 'PO'),
     ]);
-
-    if (!suppliers || !suppliers.length) {
-      Toast.error('Please create at least one supplier before issuing a purchase order.');
-      return;
-    }
-
-    const supplierOpts = suppliers.map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const poNumber = await peekDocNumber(globalState.activeShopId, 'PO');
-
-    Modal.open({
-      title: 'Create Purchase Order (PO)',
-      content: `
-        <form id="form-create-po" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>PO Number</label>
-              <input type="text" name="po_number" value="${poNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Select Supplier</label>
-              <select name="supplier_id" required>${supplierOpts}</select>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Order Notes / Terms</label>
-            <input type="text" name="notes" placeholder="e.g. Expected delivery within 5 business days" />
-          </div>
-
-          <hr style="margin:8px 0; border:0; border-top:1px solid var(--border-subtle);" />
-          <h4 style="margin:0; font-size:0.9rem;">Order Line Items</h4>
-
-          <div id="po-items-container" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="po-item-row" style="display:flex; gap:8px; align-items:center;">
-              <select class="po-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="po-qty-input" placeholder="Qty" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="po-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-            </div>
-          </div>
-
-          <button type="button" class="btn btn-outline btn-sm" id="btn-add-po-row" style="align-self:flex-start;">+ Add Another Item</button>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:12px;">Save & Issue Purchase Order</button>
-        </form>
-      `,
-      onOpen: () => {
-        const rowContainer = document.getElementById('po-items-container');
-        const addRowBtn = document.getElementById('btn-add-po-row');
-
-        if (addRowBtn && rowContainer) {
-          addRowBtn.onclick = () => {
-            const newRow = document.createElement('div');
-            newRow.className = 'po-item-row';
-            newRow.style.cssText = 'display:flex; gap:8px; align-items:center; margin-top:6px;';
-            newRow.innerHTML = `
-              <select class="po-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="po-qty-input" placeholder="Qty" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="po-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-              <button type="button" class="btn btn-outline btn-sm text-danger btn-remove-row" style="padding:4px 8px;">&times;</button>
-            `;
-            
-            newRow.querySelector('.btn-remove-row').onclick = () => newRow.remove();
-            rowContainer.appendChild(newRow);
-          };
-        }
-      },
-      onSubmit: async (fd) => {
-        const rows = document.querySelectorAll('.po-item-row');
-        let totalAmount = 0;
-        const lineItems = [];
-
-        rows.forEach((r) => {
-          const prodId = r.querySelector('.po-prod-select').value;
-          const qty = parseFloat(r.querySelector('.po-qty-input').value) || 0;
-          const unitCost = parseFloat(r.querySelector('.po-cost-input').value) || 0;
-          const totalCost = qty * unitCost;
-
-          totalAmount += totalCost;
-          lineItems.push({
-            product_id: prodId,
-            quantity_ordered: qty,
-            unit_cost: unitCost,
-            total_cost: totalCost,
-          });
-        });
-
-        const poPayload = {
-          shop_id: globalState.activeShopId,
-          po_number: (fd.po_number || '').trim() === poNumber ? null : (fd.po_number || '').trim(),
-          supplier_id: fd.supplier_id,
-          notes: fd.notes || null,
-          total_amount: totalAmount,
-          status: 'draft',
-          created_by: globalState.user?.id,
-          created_at: new Date().toISOString(),
-        };
-
-        const { data: poRes, error: poErr } = await supabase
-          .from('purchase_orders')
-          .insert([poPayload])
-          .select()
-          .single();
-
-        if (poErr) {
-          Toast.error(poErr.message);
-          return;
-        }
-
-        if (lineItems.length > 0 && poRes) {
-          const itemsPayload = lineItems.map((item) => ({
-            ...item,
-            po_id: poRes.id,
-          }));
-
-          await supabase.from('purchase_order_items').insert(itemsPayload);
-        }
-
-        Toast.success('Purchase order created successfully.');
-        await loadPurchaseOrders();
-      },
-    });
-  }
-
-  // View / Edit PO Details Modal
-  async function openPOItemsModal(po) {
-    const { data: items } = await supabase
-      .from('purchase_order_items')
-      .select('*, products(name)')
-      .eq('po_id', po.id);
-
-    const itemsListHtml = (items || []).map((i) => `
-      <tr>
-        <td><strong>${i.products?.name || 'Product'}</strong></td>
-        <td>${i.quantity_ordered}</td>
-        <td>${Number(i.unit_cost).toLocaleString()} ${currency}</td>
-        <td style="text-align:right;"><strong>${Number(i.total_cost).toLocaleString()} ${currency}</strong></td>
-      </tr>
-    `).join('');
-
-    Modal.open({
-      title: `Purchase Order details: ${po.po_number}`,
-      content: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          ${docMeta([['PO #', po.po_number], ['Created', fmtDateTime(po.created_at)], ['Created by', po.profiles?.full_name], ['Expected', po.expected_date ? new Date(po.expected_date).toLocaleDateString() : ''], ['Notes', po.notes]])}
-          <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
-            <span>Supplier: <strong>${po.suppliers?.name || 'Supplier'}</strong></span>
-            <span>Status: <strong style="text-transform:uppercase;">${po.status}</strong></span>
-          </div>
-
-          <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-            <thead>
-              <tr>
-                <th>Product</th>
-                <th>Qty Ordered</th>
-                <th>Unit Cost</th>
-                <th style="text-align:right;">Total</th>
-              </tr>
-            </thead>
-            <tbody>${itemsListHtml || '<tr><td colspan="4">No line items</td></tr>'}</tbody>
-          </table>
-
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-            <span>Total Value: <strong>${Number(po.total_amount).toLocaleString()} ${currency}</strong></span>
-            
-            <select id="po-status-update" class="form-select-sm">
-              <option value="draft" ${po.status === 'draft' ? 'selected' : ''}>Draft</option>
-              <option value="ordered" ${po.status === 'ordered' ? 'selected' : ''}>Ordered</option>
-              <option value="received" ${po.status === 'received' ? 'selected' : ''}>Received</option>
-              <option value="cancelled" ${po.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
-            </select>
-          </div>
-          
-          <button type="button" class="btn btn-teal-primary btn-block" id="btn-save-po-status">Update Status</button>
+    const onHand = new Map((inv || []).map((r) => [r.product_id, Number(r.quantity_on_hand || 0)]));
+    container.innerHTML = `
+      ${docHeader({ title: 'New purchase order', backHref: BASE })}
+      <div class="doc-card"><div class="doc-grid">
+        <div class="form-group"><label>PO number</label><input type="text" id="f-number" value="${esc(number)}" maxlength="40" title="Suggested automatically - you can edit it" /></div>
+        <div class="form-group"><label>Supplier *</label><select id="f-supplier"><option value="">Select supplier...</option>${(suppliers || []).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Expected delivery</label><input type="date" id="f-expected" /></div>
+        <div class="form-group"><label>Notes</label><input type="text" id="f-notes" placeholder="e.g. Payment terms, delivery instructions" /></div>
+      </div></div>
+      <div class="doc-card"><h4>Items to order <small style="font-weight:400;color:var(--text-muted);">- products you don't stock yet can be added with "+ New product"</small></h4><div id="grid"></div></div>
+      <div class="doc-footer">
+        <div id="foot-totals" style="font-size:.9rem;">No items yet</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a class="btn btn-outline" href="${BASE}" id="btn-cancel">Cancel</a>
+          <button class="btn btn-outline" id="btn-draft">Save as draft</button>
+          <button class="btn btn-teal-primary" id="btn-order">Save and mark as ordered</button>
         </div>
-      `,
-      onOpen: () => {
-        document.getElementById('btn-save-po-status').onclick = async () => {
-          const newStatus = document.getElementById('po-status-update').value;
-          const { error } = await supabase
-            .from('purchase_orders')
-            .update({ status: newStatus, updated_at: new Date().toISOString() })
-            .eq('id', po.id);
-
-          if (error) {
-            Toast.error(error.message);
-          } else {
-            Toast.success('PO status updated.');
-            Modal.close();
-            await loadPurchaseOrders();
-          }
-        };
-      },
-      onSubmit: () => {},
+      </div>`;
+    icons();
+    const grid = createLineGrid({
+      container: container.querySelector('#grid'), products: products || [], onHand, qtyLabel: 'Qty ordered', costLabel: 'Unit cost',
+      onChange: () => { const t = grid.totals(); container.querySelector('#foot-totals').innerHTML = `<strong>${qtyFmt(t.units)}</strong> units &nbsp;|&nbsp; Total <strong>${money(t.amount)}</strong>`; },
     });
+    grid.focusSearch();
+    const guard = (e) => { if (grid.isDirty() && !confirm('Discard this purchase order? Nothing has been saved yet.')) e.preventDefault(); };
+    container.querySelector('#doc-back-link').addEventListener('click', guard);
+    container.querySelector('#btn-cancel').addEventListener('click', guard);
+
+    const btns = [container.querySelector('#btn-draft'), container.querySelector('#btn-order')];
+    async function save(ordered) {
+      const supplierId = container.querySelector('#f-supplier').value;
+      if (!supplierId) return Toast.error('Select the supplier.');
+      const errs = grid.validate(); if (errs.length) return Toast.error(errs[0]);
+      btns.forEach((b) => (b.disabled = true));
+      const typed = container.querySelector('#f-number').value.trim();
+      const lines = grid.getLines();
+      const { data: po, error } = await supabase.from('purchase_orders').insert([{
+        shop_id: globalState.activeShopId, po_number: typed === number ? null : typed, supplier_id: supplierId,
+        status: ordered ? 'ordered' : 'draft', total_amount: grid.totals().amount,
+        notes: container.querySelector('#f-notes').value.trim() || null, created_by: globalState.user?.id,
+        expected_date: container.querySelector('#f-expected').value || null,
+      }]).select().single();
+      if (error) { btns.forEach((b) => (b.disabled = false)); return Toast.error(error.code === '23505' ? 'That PO number is already used.' : error.message); }
+      const { error: iErr } = await supabase.from('purchase_order_items').insert(lines.map((l) => ({
+        po_id: po.id, product_id: l.product_id, quantity_ordered: l.quantity, unit_cost: l.unit_cost, total_cost: l.quantity * l.unit_cost })));
+      if (iErr) { await supabase.from('purchase_orders').delete().eq('id', po.id); btns.forEach((b) => (b.disabled = false)); return Toast.error(iErr.message); }
+      Toast.success(`${po.po_number} ${ordered ? 'saved and marked as ordered' : 'saved as a draft'}.`);
+      window.location.hash = `${BASE}?view=detail&id=${po.id}`;
+    }
+    btns[0].onclick = () => save(false);
+    btns[1].onclick = () => save(true);
   }
 
-  await loadPurchaseOrders();
+  // =========================== DETAIL ===========================
+  async function renderDetail() {
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const { data: po, error } = await supabase.from('purchase_orders').select('*, suppliers(name), profiles(full_name)').eq('id', id).maybeSingle();
+    if (error || !po) {
+      container.innerHTML = `${docHeader({ title: 'Purchase order not found', backHref: BASE })}<p style="color:var(--color-danger);">${esc(error?.message || 'Not found or no access.')}</p>`;
+      return icons();
+    }
+    const [{ data: items }, { data: grns }] = await Promise.all([
+      supabase.from('purchase_order_items').select('*, products(name, sku)').eq('po_id', id),
+      supabase.from('goods_received_notes').select('id, grn_number, received_at, status').eq('po_id', id).order('received_at', { ascending: false }),
+    ]);
+    const rows = items || [];
+    const ordered = rows.reduce((t, i) => t + Number(i.quantity_ordered), 0);
+    const received = rows.reduce((t, i) => t + Number(i.quantity_received || 0), 0);
+    const total = rows.reduce((t, i) => t + Number(i.total_cost || 0), 0);
+    const st = po.status;
+    container.innerHTML = `
+      ${docHeader({
+        title: esc(po.po_number), backHref: BASE, badgeHtml: badge(st),
+        actionsHtml: `<button class="btn btn-outline" id="btn-print"><i data-lucide="printer" style="width:16px;height:16px;margin-right:6px;"></i> Print</button>
+          ${canManage && st === 'draft' ? `<button class="btn btn-teal-primary" id="btn-order">Mark as ordered</button><button class="btn btn-outline" id="btn-cancel-po" style="color:var(--color-danger);">Cancel PO</button>` : ''}
+          ${canManage && st === 'ordered' ? `<a class="btn btn-teal-primary" href="#goods-received-note?view=new&po=${po.id}">Receive goods</a>
+            ${received > 0 ? `<button class="btn btn-outline" id="btn-close-po">Close PO</button>` : `<button class="btn btn-outline" id="btn-cancel-po" style="color:var(--color-danger);">Cancel PO</button>`}` : ''}`,
+      })}
+      <div class="doc-card">${docMeta([
+        ['Supplier', po.suppliers?.name], ['Created', fmtDateTime(po.created_at)], ['Created by', po.profiles?.full_name],
+        ['Expected', po.expected_date ? new Date(`${po.expected_date}T00:00:00`).toLocaleDateString() : ''], ['Received so far', `${qtyFmt(received)} of ${qtyFmt(ordered)} units`], ['Notes', po.notes],
+      ])}</div>
+      <div class="doc-card"><h4>Items</h4><div style="overflow-x:auto;"><table class="doc-lines">
+        <thead><tr><th>#</th><th>Product</th><th class="num">Ordered</th><th class="num">Received</th><th class="num">Outstanding</th><th class="num">Unit cost</th><th class="num">Line total</th></tr></thead>
+        <tbody>${rows.map((i, n) => { const got = Number(i.quantity_received || 0); const left = Math.max(0, Number(i.quantity_ordered) - got); return `
+          <tr><td>${n + 1}</td><td><strong>${esc(i.products?.name || 'Product')}</strong></td><td class="num">${qtyFmt(i.quantity_ordered)}</td><td class="num">${qtyFmt(got)}</td>
+          <td class="num" style="${left ? 'color:var(--color-danger);' : ''}">${qtyFmt(left)}</td><td class="num">${money(i.unit_cost)}</td><td class="num">${money(i.total_cost)}</td></tr>`; }).join('')}</tbody>
+        <tfoot><tr><td colspan="2">${rows.length} item(s)</td><td class="num">${qtyFmt(ordered)}</td><td class="num">${qtyFmt(received)}</td><td></td><td></td><td class="num">${money(total)}</td></tr></tfoot>
+      </table></div></div>
+      <div class="doc-card"><h4>Goods received against this order</h4>
+        ${(grns || []).length ? `<ul style="margin:0;padding-left:18px;font-size:.875rem;line-height:1.9;">${grns.map((g) => `<li><a href="#goods-received-note?view=detail&id=${g.id}">${esc(g.grn_number)}</a> - ${fmtDateTime(g.received_at)}${g.status === 'cancelled' ? ' <em>(cancelled)</em>' : ''}</li>`).join('')}</ul>` : '<span style="color:var(--text-muted);font-size:.875rem;">Nothing received yet.</span>'}
+      </div>`;
+    icons();
 
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
-  };
+    const setStatus = (status) => supabase.from('purchase_orders').update({ status, updated_at: new Date().toISOString() }).eq('id', id);
+    const bind = (sel, fn) => { const b = container.querySelector(sel); if (b) b.onclick = () => fn(b); };
+    bind('#btn-order', (b) => runAction(b, () => setStatus('ordered'), 'Marked as ordered.', renderDetail));
+    bind('#btn-cancel-po', (b) => { if (confirm('Cancel this purchase order?')) runAction(b, () => setStatus('cancelled'), 'Purchase order cancelled.', renderDetail); });
+    bind('#btn-close-po', (b) => { if (confirm('Close this PO? The remaining quantities will no longer be expected.')) runAction(b, () => setStatus('received'), 'Purchase order closed.', renderDetail); });
+    container.querySelector('#btn-print').onclick = () => printDocument(`PO ${po.po_number}`, `
+      <h2>Purchase Order ${esc(po.po_number)}</h2>
+      <div class="meta"><div>Supplier: ${esc(po.suppliers?.name || '-')}</div><div>Date: ${esc(fmtDateTime(po.created_at))}</div>
+      <div>Expected: ${esc(po.expected_date || '-')}</div><div>Status: ${esc((ST[st] || [st])[0])}</div></div>
+      <table><thead><tr><th>#</th><th>Product</th><th class="r">Qty</th><th class="r">Unit cost</th><th class="r">Total</th></tr></thead><tbody>
+      ${rows.map((i, n) => `<tr><td>${n + 1}</td><td>${esc(i.products?.name || '')}</td><td class="r">${qtyFmt(i.quantity_ordered)}</td><td class="r">${money(i.unit_cost)}</td><td class="r">${money(i.total_cost)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td colspan="2">Total</td><td class="r">${qtyFmt(ordered)}</td><td></td><td class="r">${money(total)}</td></tr></tfoot></table>${po.notes ? `<p>Notes: ${esc(po.notes)}</p>` : ''}`);
+  }
+
+  if (view === 'new') await renderEditor(); else if (view === 'detail' && id) await renderDetail(); else await renderList();
+  return () => cleanups.forEach((fn) => fn && fn());
 }

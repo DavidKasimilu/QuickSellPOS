@@ -1,315 +1,197 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { peekDocNumber } from '../docNumbers.js';
-import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
+import {
+  esc, money, qtyFmt, ensureDocStyles, docHeader, listToolbar, pager, printDocument, dayStartISO, dayEndISO, statusBadge, runAction,
+} from '../components/DocPage.js';
+import { createLineGrid } from '../components/LineGrid.js';
 
-export async function mount(container) {
-  const currency = globalState.preferences?.currency || 'KES';
-  let unsubs = [];
+const BASE = '#purchase-return-note';
+const PAGE_SIZE = 25;
+const ST = { draft: ['Draft', 'draft'], dispatched: ['Dispatched', 'transit'], credited: ['Credited', 'posted'], cancelled: ['Cancelled', 'cancelled'] };
+const badge = (s) => statusBadge(ST, s);
 
-  container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Purchase Return Notes (PRN)</h3>
-        <span class="badge badge-teal" id="prn-count-badge">0 notes</span>
+export async function mount(container, activeTab, queryParams) {
+  ensureDocStyles();
+  const view = queryParams?.get('view') || 'list';
+  const id = queryParams?.get('id');
+  const cleanups = [];
+  const icons = () => window.lucide && window.lucide.createIcons();
+  const canManage = hasRight('inventory.manage');
+
+  async function renderList() {
+    container.innerHTML = `
+      <div class="doc-head">
+        <h3 class="doc-title">Purchase Return Notes (PRN) <span class="badge badge-teal" id="prn-count">0</span></h3>
+        <div class="doc-actions">${canManage ? `<a class="btn btn-teal-primary" href="${BASE}?view=new"><i data-lucide="plus-circle" style="width:16px;height:16px;margin-right:6px;"></i> New return</a>` : ''}</div>
       </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-create-prn">
-          <i data-lucide="plus-circle" style="width:16px; height:16px; margin-right:6px;"></i> Issue Return Note
-        </button>
-      </div>
-    </div>
-
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="prn-table-content"></div>
-    </div>
-  `;
-
-  document.getElementById('btn-create-prn').onclick = () => openPRNModal();
-
-  async function loadPurchaseReturnNotes() {
-    const tableArea = document.getElementById('prn-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading Purchase Return Notes...</p>`;
-
-    let query = supabase
-      .from('purchase_return_notes')
-      .select('*, suppliers(name), profiles(full_name)')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: prns, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('prn-count-badge');
-    if (countBadge) countBadge.textContent = `${prns?.length || 0} notes`;
-
-    renderDataTable({
-      targetId: 'prn-table-content',
-      columns: [
-        { label: 'PRN Reference', key: 'prn_number', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Supplier', key: 'suppliers', render: (sup) => sup?.name || 'General Supplier' },
-        { 
-          label: 'Status', 
-          key: 'status', 
-          render: (st) => {
-            const status = (st || 'draft').toLowerCase();
-            let badgeClass = 'badge';
-            if (status === 'dispatched' || status === 'credited' || status === 'completed') badgeClass = 'badge badge-teal';
-            else if (status === 'cancelled') badgeClass = 'badge text-danger';
-            return `<span class="${badgeClass}">${status.toUpperCase()}</span>`;
-          } 
-        },
-        { label: 'Return Reason', key: 'return_reason', render: (r) => r || '-' },
-        { label: 'Issued By', key: 'profiles', render: (p) => p?.full_name || 'Staff' },
-        { label: 'Created Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
+      <div class="chart-box" style="padding:0;"><div id="prn-toolbar"></div><div style="overflow-x:auto;"><div id="prn-table"></div></div><div id="prn-pager"></div></div>`;
+    icons();
+    const { data: suppliers } = await supabase.from('suppliers').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).order('name');
+    let page = 0;
+    const tb = listToolbar(container.querySelector('#prn-toolbar'), {
+      searchPlaceholder: 'PRN number or reason',
+      selects: [
+        { key: 'supplier', label: 'Supplier', options: [['', 'All suppliers'], ...(suppliers || []).map((s) => [s.id, s.name])] },
+        { key: 'status', label: 'Status', options: [['', 'All'], ['draft', 'Draft'], ['dispatched', 'Dispatched'], ['credited', 'Credited'], ['cancelled', 'Cancelled']] },
       ],
-      data: prns || [],
-      actionLabel: 'View',
-      onRowClick: (id) => { const item = (prns || []).find((x) => x.id === id); if (item) openPRNDetailsModal(item); },
-      onAction: (action, id) => {
-        const item = prns.find((p) => p.id === id);
-        if (action === 'edit' && item) openPRNDetailsModal(item);
-        else if (action === 'delete' && item) deletePRN(item.id);
-      },
+      onChange: () => { page = 0; load(); },
     });
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Delete PRN
-  async function deletePRN(prnId) {
-    if (!confirm('Are you sure you want to delete this Purchase Return Note? Associated line items will be removed.')) return;
-
-    await supabase.from('prn_items').delete().eq('prn_id', prnId);
-    
-    const { error } = await supabase.from('purchase_return_notes').delete().eq('id', prnId);
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success('PRN record deleted.');
-      await loadPurchaseReturnNotes();
+    cleanups.push(() => tb.destroy());
+    async function load() {
+      const f = tb.getValues();
+      const tableEl = container.querySelector('#prn-table');
+      tableEl.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+      let q = supabase.from('purchase_return_notes').select('*, suppliers(name), profiles(full_name)', { count: 'exact' }).order('created_at', { ascending: false });
+      q = scoped(q);
+      if (f.search) { const s = f.search.replace(/[%,()*]/g, ' ').trim(); if (s) q = q.or(`prn_number.ilike.%${s}%,return_reason.ilike.%${s}%`); }
+      if (f.supplier) q = q.eq('supplier_id', f.supplier);
+      if (f.status) q = q.eq('status', f.status);
+      if (f.from) q = q.gte('created_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('created_at', dayEndISO(f.to));
+      q = q.range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px;color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+      const totals = {};
+      if (rows?.length) {
+        const { data: its } = await supabase.from('prn_items').select('prn_id, quantity, unit_cost').in('prn_id', rows.map((r) => r.id));
+        (its || []).forEach((i) => { totals[i.prn_id] = (totals[i.prn_id] || 0) + Number(i.quantity) * Number(i.unit_cost); });
+      }
+      container.querySelector('#prn-count').textContent = count ?? 0;
+      const open = (rid) => { window.location.hash = `${BASE}?view=detail&id=${rid}`; };
+      renderDataTable({
+        targetId: 'prn-table',
+        columns: [
+          { label: 'PRN #', key: 'prn_number', render: (v) => `<strong>${esc(v)}</strong>` },
+          { label: 'Created', key: 'created_at', render: (d) => fmtDateTime(d) },
+          { label: 'Supplier', key: 'suppliers', render: (s) => esc(s?.name || '-') },
+          { label: 'Reason', key: 'return_reason', render: (r) => esc(r || '-') },
+          { label: 'Value', key: 'id', align: 'right', render: (rid) => money(totals[rid] || 0) },
+          { label: 'Status', key: 'status', render: (s) => badge(s) },
+        ],
+        data: rows || [], actionLabel: 'View', onRowClick: open, onAction: (a, rid) => open(rid),
+      });
+      pager(container.querySelector('#prn-pager'), { page, pageSize: PAGE_SIZE, total: count || 0, onPage: (p) => { page = p; load(); } });
     }
+    await load();
   }
 
-  // Create PRN Modal
-  async function openPRNModal() {
-    const [{ data: suppliers }, { data: products }] = await Promise.all([
-      supabase.from('suppliers').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).order('name'),
-      supabase.from('products').select('id, name, cost_price').eq('shop_id', globalState.activeShopId || NIL_UUID).eq('is_active', true).order('name')
+  async function renderEditor() {
+    if (!canManage) { window.location.hash = BASE; return; }
+    const shopId = globalState.activeShopId || NIL_UUID;
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const [{ data: suppliers }, { data: products }, { data: inv }, number] = await Promise.all([
+      supabase.from('suppliers').select('id, name').eq('shop_id', shopId).order('name'),
+      supabase.from('products').select('id, name, sku, barcode, cost_price').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
+      supabase.from('inventory').select('product_id, quantity_on_hand').eq('shop_id', shopId).limit(10000),
+      peekDocNumber(globalState.activeShopId, 'PRN'),
     ]);
-
-    if (!suppliers || !suppliers.length) {
-      Toast.error('Please add at least one supplier before issuing a return note.');
-      return;
-    }
-
-    const supplierOpts = suppliers.map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const prnNumber = await peekDocNumber(globalState.activeShopId, 'PRN');
-
-    Modal.open({
-      title: 'Issue Purchase Return Note (PRN)',
-      content: `
-        <form id="form-create-prn" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>PRN Number</label>
-              <input type="text" name="prn_number" value="${prnNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Target Supplier</label>
-              <select name="supplier_id" required>${supplierOpts}</select>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Reason for Return</label>
-            <input type="text" name="return_reason" placeholder="e.g. Damaged goods / Expired items / Incorrect specification" required />
-          </div>
-
-          <hr style="margin:8px 0; border:0; border-top:1px solid var(--border-subtle);" />
-          <h4 style="margin:0; font-size:0.9rem;">Returned Line Items</h4>
-
-          <div id="prn-items-container" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="prn-item-row" style="display:flex; gap:8px; align-items:center;">
-              <select class="prn-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="prn-qty-input" placeholder="Qty Returned" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="prn-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-            </div>
-          </div>
-
-          <button type="button" class="btn btn-outline btn-sm" id="btn-add-prn-row" style="align-self:flex-start;">+ Add Another Item</button>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:12px;">Confirm Return & Deduct Stock</button>
-        </form>
-      `,
-      onOpen: () => {
-        const rowContainer = document.getElementById('prn-items-container');
-        const addRowBtn = document.getElementById('btn-add-prn-row');
-
-        if (addRowBtn && rowContainer) {
-          addRowBtn.onclick = () => {
-            const newRow = document.createElement('div');
-            newRow.className = 'prn-item-row';
-            newRow.style.cssText = 'display:flex; gap:8px; align-items:center; margin-top:6px;';
-            newRow.innerHTML = `
-              <select class="prn-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="prn-qty-input" placeholder="Qty Returned" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="prn-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-              <button type="button" class="btn btn-outline btn-sm text-danger btn-remove-row" style="padding:4px 8px;">&times;</button>
-            `;
-            
-            newRow.querySelector('.btn-remove-row').onclick = () => newRow.remove();
-            rowContainer.appendChild(newRow);
-          };
-        }
-      },
-      onSubmit: async (fd) => {
-        const rows = document.querySelectorAll('.prn-item-row');
-        const lineItems = [];
-
-        rows.forEach((r) => {
-          const prodId = r.querySelector('.prn-prod-select').value;
-          const qty = parseFloat(r.querySelector('.prn-qty-input').value) || 0;
-          const unitCost = parseFloat(r.querySelector('.prn-cost-input').value) || 0;
-
-          lineItems.push({
-            product_id: prodId,
-            quantity: qty,
-            unit_cost: unitCost,
-          });
-        });
-
-        const prnPayload = {
-          shop_id: globalState.activeShopId,
-          prn_number: (fd.prn_number || '').trim() === prnNumber ? null : (fd.prn_number || '').trim(),
-          supplier_id: fd.supplier_id,
-          return_reason: fd.return_reason || null,
-          status: 'draft',
-          created_by: globalState.user?.id,
-          created_at: new Date().toISOString(),
-        };
-
-        const { data: prnRes, error: prnErr } = await supabase
-          .from('purchase_return_notes')
-          .insert([prnPayload])
-          .select()
-          .single();
-
-        if (prnErr) {
-          Toast.error(prnErr.message);
-          return;
-        }
-
-        if (lineItems.length > 0 && prnRes) {
-          const itemsPayload = lineItems.map((item) => ({
-            ...item,
-            prn_id: prnRes.id,
-          }));
-
-          const { error: itemsErr } = await supabase.from('prn_items').insert(itemsPayload);
-          if (itemsErr) {
-            await supabase.from('purchase_return_notes').delete().eq('id', prnRes.id);
-            Toast.error(itemsErr.message);
-            return;
-          }
-        }
-
-        Toast.success('Return note saved as draft. Stock is deducted when you set it to Dispatched.');
-        await loadPurchaseReturnNotes();
-      },
-    });
-  }
-
-  // View PRN Line Items Modal
-  async function openPRNDetailsModal(prn) {
-    const { data: items } = await supabase
-      .from('prn_items')
-      .select('*, products(name)')
-      .eq('prn_id', prn.id);
-
-    const itemsListHtml = (items || []).map((i) => `
-      <tr>
-        <td><strong>${i.products?.name || 'Product'}</strong></td>
-        <td>${i.quantity}</td>
-        <td>${Number(i.unit_cost).toLocaleString()} ${currency}</td>
-        <td style="text-align:right;"><strong>${(Number(i.quantity) * Number(i.unit_cost)).toLocaleString()} ${currency}</strong></td>
-      </tr>
-    `).join('');
-
-    Modal.open({
-      title: `Purchase Return Note: ${prn.prn_number}`,
-      content: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          ${docMeta([['PRN #', prn.prn_number], ['Created', fmtDateTime(prn.created_at)], ['Issued by', prn.profiles?.full_name], ['Dispatched', fmtDateTime(prn.dispatched_at)], ['Total refund value', `${sum(items, (i) => i.quantity * i.unit_cost).toLocaleString()} ${currency}`]])}
-          <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
-            <span>Supplier: <strong>${prn.suppliers?.name || 'Supplier'}</strong></span>
-            <span>Reason: <strong>${prn.return_reason || 'N/A'}</strong></span>
-          </div>
-
-          <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-            <thead>
-              <tr>
-                <th>Product</th>
-                <th>Qty Returned</th>
-                <th>Unit Cost</th>
-                <th style="text-align:right;">Total Refund Value</th>
-              </tr>
-            </thead>
-            <tbody>${itemsListHtml || '<tr><td colspan="4">No line items</td></tr>'}</tbody>
-          </table>
-
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-            <span>Current Status: <strong style="text-transform:uppercase;">${prn.status}</strong></span>
-            <select id="prn-status-update" class="form-select-sm">
-              <option value="draft" ${prn.status === 'draft' ? 'selected' : ''}>Draft</option>
-              <option value="dispatched" ${prn.status === 'dispatched' ? 'selected' : ''}>Dispatched</option>
-              <option value="credited" ${prn.status === 'credited' ? 'selected' : ''}>Credited</option>
-              <option value="cancelled" ${prn.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
-            </select>
-          </div>
-
-          <button type="button" class="btn btn-teal-primary btn-block" id="btn-save-prn-status">Update Return Status</button>
+    const onHand = new Map((inv || []).map((r) => [r.product_id, Number(r.quantity_on_hand || 0)]));
+    container.innerHTML = `
+      ${docHeader({ title: 'New purchase return', backHref: BASE })}
+      <div class="doc-card"><div class="doc-grid">
+        <div class="form-group"><label>PRN number</label><input type="text" id="f-number" value="${esc(number)}" maxlength="40" title="Suggested automatically - you can edit it" /></div>
+        <div class="form-group"><label>Supplier *</label><select id="f-supplier"><option value="">Select supplier...</option>${(suppliers || []).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="form-group" style="grid-column:span 2;"><label>Return reason *</label><input type="text" id="f-reason" placeholder="e.g. Damaged goods / Expired items / Wrong specification" /></div>
+      </div></div>
+      <div class="doc-card"><h4>Items to return</h4><div id="grid"></div></div>
+      <div class="doc-footer">
+        <div id="foot-totals" style="font-size:.9rem;">No items yet</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a class="btn btn-outline" href="${BASE}" id="btn-cancel">Cancel</a>
+          <button class="btn btn-outline" id="btn-draft">Save as draft</button>
+          <button class="btn btn-teal-primary" id="btn-dispatch">Save and dispatch now</button>
         </div>
-      `,
-      onOpen: () => {
-        document.getElementById('btn-save-prn-status').onclick = async () => {
-          const newStatus = document.getElementById('prn-status-update').value;
-          const { error } = await supabase
-            .from('purchase_return_notes')
-            .update({ status: newStatus, dispatched_at: newStatus === 'dispatched' ? new Date().toISOString() : null })
-            .eq('id', prn.id);
-
-          if (error) {
-            Toast.error(error.message);
-          } else {
-            Toast.success('PRN status updated.');
-            Modal.close();
-            await loadPurchaseReturnNotes();
-          }
-        };
-      },
-      onSubmit: () => {},
+      </div>`;
+    icons();
+    const grid = createLineGrid({
+      container: container.querySelector('#grid'), products: products || [], onHand, qtyLabel: 'Qty to return', costLabel: 'Unit cost',
+      limitToOnHand: true, allowNewProduct: false,
+      onChange: () => { const t = grid.totals(); container.querySelector('#foot-totals').innerHTML = `<strong>${qtyFmt(t.units)}</strong> units &nbsp;|&nbsp; Value <strong>${money(t.amount)}</strong>`; },
     });
+    grid.focusSearch();
+    const guard = (e) => { if (grid.isDirty() && !confirm('Discard this return? Nothing has been saved yet.')) e.preventDefault(); };
+    container.querySelector('#doc-back-link').addEventListener('click', guard);
+    container.querySelector('#btn-cancel').addEventListener('click', guard);
+    const btns = [container.querySelector('#btn-draft'), container.querySelector('#btn-dispatch')];
+    async function save(dispatchNow) {
+      const supplierId = container.querySelector('#f-supplier').value;
+      const reason = container.querySelector('#f-reason').value.trim();
+      if (!supplierId) return Toast.error('Select the supplier.');
+      if (!reason) return Toast.error('Enter the reason for the return.');
+      const errs = grid.validate(); if (errs.length) return Toast.error(errs[0]);
+      btns.forEach((b) => (b.disabled = true));
+      const typed = container.querySelector('#f-number').value.trim();
+      const { data: prn, error } = await supabase.from('purchase_return_notes').insert([{
+        shop_id: globalState.activeShopId, prn_number: typed === number ? null : typed, supplier_id: supplierId,
+        return_reason: reason, status: 'draft', created_by: globalState.user?.id }]).select().single();
+      if (error) { btns.forEach((b) => (b.disabled = false)); return Toast.error(error.code === '23505' ? 'That PRN number is already used.' : error.message); }
+      const { error: iErr } = await supabase.from('prn_items').insert(grid.getLines().map((l) => ({ prn_id: prn.id, product_id: l.product_id, quantity: l.quantity, unit_cost: l.unit_cost })));
+      if (iErr) { await supabase.from('purchase_return_notes').delete().eq('id', prn.id); btns.forEach((b) => (b.disabled = false)); return Toast.error(iErr.message); }
+      if (dispatchNow) {
+        const { error: dErr } = await supabase.from('purchase_return_notes').update({ status: 'dispatched', dispatched_at: new Date().toISOString() }).eq('id', prn.id);
+        if (dErr) Toast.error(`Saved as a draft, but it could not be dispatched: ${dErr.message}`);
+        else Toast.success(`${prn.prn_number} dispatched. Stock has been deducted.`);
+      } else Toast.success(`${prn.prn_number} saved as a draft. No stock has moved yet.`);
+      window.location.hash = `${BASE}?view=detail&id=${prn.id}`;
+    }
+    btns[0].onclick = () => save(false);
+    btns[1].onclick = () => save(true);
   }
 
-  await loadPurchaseReturnNotes();
+  async function renderDetail() {
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const { data: prn, error } = await supabase.from('purchase_return_notes').select('*, suppliers(name), profiles(full_name)').eq('id', id).maybeSingle();
+    if (error || !prn) {
+      container.innerHTML = `${docHeader({ title: 'Return note not found', backHref: BASE })}<p style="color:var(--color-danger);">${esc(error?.message || 'Not found or no access.')}</p>`;
+      return icons();
+    }
+    const { data: items } = await supabase.from('prn_items').select('*, products(name, sku)').eq('prn_id', id);
+    const rows = items || [];
+    const units = rows.reduce((t, i) => t + Number(i.quantity), 0);
+    const total = rows.reduce((t, i) => t + Number(i.quantity) * Number(i.unit_cost), 0);
+    const st = prn.status;
+    container.innerHTML = `
+      ${docHeader({
+        title: esc(prn.prn_number), backHref: BASE, badgeHtml: badge(st),
+        actionsHtml: `<button class="btn btn-outline" id="btn-print"><i data-lucide="printer" style="width:16px;height:16px;margin-right:6px;"></i> Print</button>
+          ${canManage && st === 'draft' ? `<button class="btn btn-teal-primary" id="btn-dispatch">Dispatch</button><button class="btn btn-outline" id="btn-cancel-prn" style="color:var(--color-danger);">Cancel draft</button>` : ''}
+          ${canManage && st === 'dispatched' ? `<button class="btn btn-teal-primary" id="btn-credit">Mark as credited</button><button class="btn btn-outline" id="btn-cancel-prn" style="color:var(--color-danger);">Cancel and restore stock</button>` : ''}`,
+      })}
+      ${st === 'cancelled' ? `<div class="doc-banner">This return was cancelled.</div>` : ''}
+      <div class="doc-card">${docMeta([
+        ['Supplier', prn.suppliers?.name], ['Created', fmtDateTime(prn.created_at)], ['Created by', prn.profiles?.full_name],
+        ['Dispatched', prn.dispatched_at ? fmtDateTime(prn.dispatched_at) : ''], ['Reason', prn.return_reason],
+      ])}</div>
+      <div class="doc-card"><h4>Items</h4><div style="overflow-x:auto;"><table class="doc-lines">
+        <thead><tr><th>#</th><th>Product</th><th class="num">Qty returned</th><th class="num">Unit cost</th><th class="num">Line total</th></tr></thead>
+        <tbody>${rows.map((i, n) => `<tr><td>${n + 1}</td><td><strong>${esc(i.products?.name || 'Product')}</strong></td><td class="num">${qtyFmt(i.quantity)}</td><td class="num">${money(i.unit_cost)}</td><td class="num">${money(i.quantity * i.unit_cost)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td colspan="2">${rows.length} item(s)</td><td class="num">${qtyFmt(units)}</td><td></td><td class="num">${money(total)}</td></tr></tfoot>
+      </table></div>
+      ${st === 'draft' ? `<p style="font-size:.8125rem;color:var(--text-muted);margin:12px 0 0;">Stock is removed when you dispatch this return.</p>` : ''}</div>`;
+    icons();
+    const update = (patch) => supabase.from('purchase_return_notes').update(patch).eq('id', id);
+    const bind = (sel, fn) => { const b = container.querySelector(sel); if (b) b.onclick = () => fn(b); };
+    bind('#btn-dispatch', (b) => { if (confirm(`Dispatch ${prn.prn_number}? ${qtyFmt(units)} unit(s) will be deducted from stock now.`)) runAction(b, () => update({ status: 'dispatched', dispatched_at: new Date().toISOString() }), 'Dispatched. Stock deducted.', renderDetail); });
+    bind('#btn-credit', (b) => { if (confirm('Mark this return as credited by the supplier?')) runAction(b, () => update({ status: 'credited' }), 'Marked as credited.', renderDetail); });
+    bind('#btn-cancel-prn', (b) => {
+      const msg = st === 'draft' ? 'Cancel this draft?' : 'Cancel this return? The stock will be put back.';
+      if (confirm(msg)) runAction(b, () => update({ status: 'cancelled' }), 'Return cancelled.', renderDetail);
+    });
+    container.querySelector('#btn-print').onclick = () => printDocument(`PRN ${prn.prn_number}`, `
+      <h2>Purchase Return Note ${esc(prn.prn_number)}</h2>
+      <div class="meta"><div>Supplier: ${esc(prn.suppliers?.name || '-')}</div><div>Date: ${esc(fmtDateTime(prn.created_at))}</div>
+      <div>Reason: ${esc(prn.return_reason || '-')}</div><div>Status: ${esc((ST[st] || [st])[0])}</div></div>
+      <table><thead><tr><th>#</th><th>Product</th><th class="r">Qty</th><th class="r">Unit cost</th><th class="r">Total</th></tr></thead><tbody>
+      ${rows.map((i, n) => `<tr><td>${n + 1}</td><td>${esc(i.products?.name || '')}</td><td class="r">${qtyFmt(i.quantity)}</td><td class="r">${money(i.unit_cost)}</td><td class="r">${money(i.quantity * i.unit_cost)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td colspan="2">Total</td><td class="r">${qtyFmt(units)}</td><td></td><td class="r">${money(total)}</td></tr></tfoot></table>`);
+  }
 
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
-  };
+  if (view === 'new') await renderEditor(); else if (view === 'detail' && id) await renderDetail(); else await renderList();
+  return () => cleanups.forEach((fn) => fn && fn());
 }
