@@ -1,302 +1,302 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { peekDocNumber } from '../docNumbers.js';
-import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
-import { scoped } from '../tenant.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
+import { scoped, NIL_UUID } from '../tenant.js';
+import {
+  esc, money, qtyFmt, ensureDocStyles, docHeader, listToolbar, pager, printDocument, dayStartISO, dayEndISO, statusBadge, runAction,
+} from '../components/DocPage.js';
 
-export async function mount(container) {
-  let unsubs = [];
+const BASE = '#inventory-counts';
+const PAGE_SIZE = 25;
+const MAX_ROWS = 300; // rows drawn at once on the counting sheet (use search / filter to reach the rest)
+const ST = { in_progress: ['In progress', 'transit'], completed: ['Completed', 'posted'], cancelled: ['Cancelled', 'cancelled'] };
+const badge = (s) => statusBadge(ST, s);
+const varHtml = (v) => (v == null ? '<span style="color:var(--text-muted);">-</span>'
+  : `<strong style="color:${v === 0 ? 'var(--text-muted)' : v > 0 ? 'var(--teal-600)' : 'var(--color-danger)'};">${v > 0 ? '+' : ''}${qtyFmt(v)}</strong>`);
 
-  container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Inventory Counts & Physical Audits</h3>
-        <span class="badge badge-teal" id="counts-count-badge">0 audits</span>
+export async function mount(container, activeTab, queryParams) {
+  ensureDocStyles();
+  const view = queryParams?.get('view') || 'list';
+  const id = queryParams?.get('id');
+  const cleanups = [];
+  const icons = () => window.lucide && window.lucide.createIcons();
+  const canManage = hasRight('inventory.manage');
+  const loading = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+
+  // =========================== LIST ===========================
+  async function renderList() {
+    container.innerHTML = `
+      <div class="doc-head">
+        <h3 class="doc-title">Stock Counts <span class="badge badge-teal" id="ct-count">0</span></h3>
+        <div class="doc-actions">${canManage ? `<a class="btn btn-teal-primary" href="${BASE}?view=new"><i data-lucide="plus-circle" style="width:16px;height:16px;margin-right:6px;"></i> Start a count</a>` : ''}</div>
       </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-start-count">
-          <i data-lucide="clipboard-check" style="width:16px; height:16px; margin-right:6px;"></i> Start New Inventory Count
-        </button>
-      </div>
-    </div>
-
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="counts-table-content"></div>
-    </div>
-  `;
-
-  document.getElementById('btn-start-count').onclick = () => openInventoryCountModal();
-
-  async function loadInventoryAudits() {
-    const tableArea = document.getElementById('counts-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading Inventory Audits...</p>`;
-
-    let query = supabase
-      .from('inventory_audits')
-      .select('*, profiles(full_name)')
-      .order('created_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: audits, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('counts-count-badge');
-    if (countBadge) countBadge.textContent = `${audits?.length || 0} audits`;
-
-    renderDataTable({
-      targetId: 'counts-table-content',
-      columns: [
-        { label: 'Audit Reference', key: 'audit_number', render: (val) => `<strong>${val}</strong>` },
-        { 
-          label: 'Status', 
-          key: 'status', 
-          render: (st) => {
-            const status = (st || 'in_progress').toLowerCase();
-            let badgeClass = 'badge';
-            if (status === 'completed') badgeClass = 'badge badge-teal';
-            else if (status === 'cancelled') badgeClass = 'badge text-danger';
-            return `<span class="${badgeClass}">${status.replace('_', ' ').toUpperCase()}</span>`;
-          } 
-        },
-        { label: 'Audit Notes', key: 'notes', render: (n) => n || '-' },
-        { label: 'Initiated By', key: 'profiles', render: (p) => p?.full_name || 'Staff' },
-        { label: 'Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
-      ],
-      data: audits || [],
-      actionLabel: 'View',
-      onRowClick: (id) => { const item = (audits || []).find((x) => x.id === id); if (item) openAuditDetailsModal(item); },
-      onAction: (action, id) => {
-        const item = audits.find((a) => a.id === id);
-        if (action === 'edit' && item) openAuditDetailsModal(item);
-        else if (action === 'delete' && item) deleteAudit(item.id);
-      },
+      <div class="chart-box" style="padding:0;"><div id="ct-toolbar"></div><div style="overflow-x:auto;"><div id="ct-table"></div></div><div id="ct-pager"></div></div>`;
+    icons();
+    let page = 0;
+    const tb = listToolbar(container.querySelector('#ct-toolbar'), {
+      searchPlaceholder: 'Count number',
+      selects: [{ key: 'status', label: 'Status', options: [['', 'All'], ['in_progress', 'In progress'], ['completed', 'Completed'], ['cancelled', 'Cancelled']] }],
+      onChange: () => { page = 0; load(); },
     });
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Delete Audit Record
-  async function deleteAudit(auditId) {
-    if (!confirm('Are you sure you want to delete this physical inventory audit record?')) return;
-
-    await supabase.from('inventory_audit_items').delete().eq('audit_id', auditId);
-    
-    const { error } = await supabase.from('inventory_audits').delete().eq('id', auditId);
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success('Inventory audit record deleted.');
-      await loadInventoryAudits();
+    cleanups.push(() => tb.destroy());
+    async function load() {
+      const f = tb.getValues();
+      const tableEl = container.querySelector('#ct-table');
+      tableEl.innerHTML = loading;
+      let q = supabase.from('inventory_audits').select('*, profiles(full_name)', { count: 'exact' }).order('created_at', { ascending: false });
+      q = scoped(q);
+      if (f.search) { const s = f.search.replace(/[%,()*]/g, ' ').trim(); if (s) q = q.ilike('audit_number', `%${s}%`); }
+      if (f.status) q = q.eq('status', f.status);
+      if (f.from) q = q.gte('created_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('created_at', dayEndISO(f.to));
+      q = q.range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px;color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+      const prog = {};
+      if (rows?.length) {
+        const { data: its } = await supabase.from('inventory_audit_items').select('audit_id, counted_qty, discrepancy').in('audit_id', rows.map((r) => r.id)).limit(20000);
+        (its || []).forEach((i) => { const p = (prog[i.audit_id] ||= { n: 0, c: 0, v: 0 }); p.n += 1; if (i.counted_qty != null) { p.c += 1; if (Number(i.discrepancy) !== 0) p.v += 1; } });
+      }
+      container.querySelector('#ct-count').textContent = count ?? 0;
+      const open = (rid) => { window.location.hash = `${BASE}?view=detail&id=${rid}`; };
+      renderDataTable({
+        targetId: 'ct-table',
+        columns: [
+          { label: 'Count #', key: 'audit_number', render: (v) => `<strong>${esc(v)}</strong>` },
+          { label: 'Started', key: 'created_at', render: (d) => fmtDateTime(d) },
+          { label: 'Counted by', key: 'profiles', render: (p) => esc(p?.full_name || '-') },
+          { label: 'Progress', key: 'id', render: (rid) => (prog[rid] ? `${prog[rid].c} / ${prog[rid].n} counted` : '-') },
+          { label: 'With variance', key: 'id', render: (rid) => (prog[rid] ? prog[rid].v : '-') },
+          { label: 'Status', key: 'status', render: (s) => badge(s) },
+        ],
+        data: rows || [], actionLabel: 'Open', onRowClick: open, onAction: (a, rid) => open(rid),
+      });
+      pager(container.querySelector('#ct-pager'), { page, pageSize: PAGE_SIZE, total: count || 0, onPage: (p) => { page = p; load(); } });
     }
+    await load();
   }
 
-  // Start New Count Modal
-  async function openInventoryCountModal() {
-    let query = supabase
-      .from('inventory')
-      .select('product_id, quantity_on_hand, products(id, name, barcode)')
-      .eq('shop_id', globalState.activeShopId);
-
-    const { data: inventoryData } = await query;
-
-    if (!inventoryData || !inventoryData.length) {
-      Toast.error('No inventory items found to count in this store branch.');
-      return;
-    }
-
-    const auditNo = await peekDocNumber(globalState.activeShopId, 'AUD');
-
-    const rowsHtml = inventoryData.map((item) => `
-      <tr class="audit-count-row" data-prod-id="${item.product_id}" data-system-qty="${item.quantity_on_hand || 0}">
-        <td>
-          <strong>${item.products?.name || 'Product'}</strong>
-          <div style="font-size:0.75rem; color:var(--text-muted);">${item.products?.barcode || ''}</div>
-        </td>
-        <td><strong class="sys-qty-cell">${item.quantity_on_hand || 0}</strong></td>
-        <td>
-          <input type="number" step="0.01" class="form-input-sm audit-counted-input" value="${item.quantity_on_hand || 0}" style="width:90px;" />
-        </td>
-        <td><span class="audit-discrepancy-tag" style="font-weight:bold; color:var(--text-muted);">0</span></td>
-      </tr>
-    `).join('');
-
-    Modal.open({
-      title: 'Start Physical Inventory Count',
-      content: `
-        <form id="form-create-audit" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Audit Number</label>
-            <input type="text" name="audit_number" value="${auditNo}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
-          </div>
-
-          <div class="form-group">
-            <label>Audit Session Remarks</label>
-            <input type="text" name="notes" placeholder="e.g. Monthly end of month stock count" required />
-          </div>
-
-          <hr style="margin:8px 0; border:0; border-top:1px solid var(--border-subtle);" />
-          <h4 style="margin:0; font-size:0.9rem;">Physical Item Counting Sheet</h4>
-
-          <div style="max-height:300px; overflow-y:auto; border:1px solid var(--border-subtle); border-radius:6px;">
-            <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-              <thead>
-                <tr>
-                  <th>Product</th>
-                  <th>System Stock</th>
-                  <th>Counted Stock</th>
-                  <th>Discrepancy</th>
-                </tr>
-              </thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
-          </div>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:12px;">Submit Audit & Reconcile Stock</button>
-        </form>
-      `,
-      onOpen: () => {
-        // Calculate discrepancy in real-time
-        document.querySelectorAll('.audit-count-row').forEach((row) => {
-          const input = row.querySelector('.audit-counted-input');
-          const discTag = row.querySelector('.audit-discrepancy-tag');
-          const sysQty = parseFloat(row.dataset.systemQty) || 0;
-
-          if (input && discTag) {
-            input.oninput = () => {
-              const countedQty = parseFloat(input.value) || 0;
-              const diff = countedQty - sysQty;
-              
-              discTag.textContent = diff > 0 ? `+${diff}` : `${diff}`;
-              if (diff === 0) discTag.style.color = 'var(--text-muted)';
-              else if (diff > 0) discTag.style.color = 'var(--teal-600)';
-              else discTag.style.color = 'var(--color-danger)';
-            };
-          }
-        });
-      },
-      onSubmit: async (fd) => {
-        const rows = document.querySelectorAll('.audit-count-row');
-        const lineItems = [];
-
-        rows.forEach((r) => {
-          const prodId = r.dataset.prodId;
-          const sysQty = parseFloat(r.dataset.systemQty) || 0;
-          const countedQty = parseFloat(r.querySelector('.audit-counted-input').value) || 0;
-          const discrepancy = countedQty - sysQty;
-
-          lineItems.push({
-            product_id: prodId,
-            system_qty: sysQty,
-            counted_qty: countedQty,
-            discrepancy: discrepancy,
-          });
-        });
-
-        const auditPayload = {
-          shop_id: globalState.activeShopId,
-          audit_number: (fd.audit_number || '').trim() === auditNo ? null : (fd.audit_number || '').trim(),
-          notes: fd.notes || null,
-          status: 'completed',
-          initiated_by: globalState.user?.id,
-          completed_at: new Date().toISOString(),
-          created_at: new Date().toISOString(),
-        };
-
-        const { data: auditRes, error: auditErr } = await supabase
-          .from('inventory_audits')
-          .insert([auditPayload])
-          .select()
-          .single();
-
-        if (auditErr) {
-          Toast.error(auditErr.message);
-          return;
-        }
-
-        if (lineItems.length > 0 && auditRes) {
-          const itemsPayload = lineItems.map((item) => ({
-            ...item,
-            audit_id: auditRes.id,
-          }));
-
-          await supabase.from('inventory_audit_items').insert(itemsPayload);
-
-          // Update actual inventory levels to match counted quantity
-          for (const item of lineItems) {
-            await supabase
-              .from('inventory')
-              .update({
-                quantity_on_hand: item.counted_qty,
-                updated_at: new Date().toISOString(),
-              })
-              .eq('shop_id', globalState.activeShopId)
-              .eq('product_id', item.product_id);
-          }
-        }
-
-        Toast.success('Inventory audit submitted and stock quantities updated.');
-        await loadInventoryAudits();
-      },
-    });
-  }
-
-  // View Audit Details Modal
-  async function openAuditDetailsModal(audit) {
-    const { data: items } = await supabase
-      .from('inventory_audit_items')
-      .select('*, products(name)')
-      .eq('audit_id', audit.id);
-
-    const itemsListHtml = (items || []).map((i) => {
-      const diff = Number(i.discrepancy || 0);
-      const diffColor = diff === 0 ? 'var(--text-muted)' : (diff > 0 ? 'var(--teal-600)' : 'var(--color-danger)');
-      return `
-        <tr>
-          <td><strong>${i.products?.name || 'Product'}</strong></td>
-          <td>${i.system_qty}</td>
-          <td>${i.counted_qty}</td>
-          <td><strong style="color:${diffColor};">${diff > 0 ? `+${diff}` : diff}</strong></td>
-        </tr>
-      `;
-    }).join('');
-
-    Modal.open({
-      title: `Audit Summary: ${audit.audit_number}`,
-      content: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          ${docMeta([['Count #', audit.audit_number], ['Date', fmtDateTime(audit.completed_at || audit.created_at)], ['Counted by', audit.profiles?.full_name], ['Items counted', (items || []).length], ['Items with variance', (items || []).filter((i) => Number(i.discrepancy) !== 0).length]])}
-          <div style="font-size:0.875rem;">Remarks: <strong>${audit.notes || 'N/A'}</strong></div>
-
-          <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-            <thead>
-              <tr>
-                <th>Product</th>
-                <th>System Stock</th>
-                <th>Counted Stock</th>
-                <th>Discrepancy</th>
-              </tr>
-            </thead>
-            <tbody>${itemsListHtml || '<tr><td colspan="4">No line items</td></tr>'}</tbody>
-          </table>
+  // =========================== START ===========================
+  async function renderStart() {
+    if (!canManage) { window.location.hash = BASE; return; }
+    const shopId = globalState.activeShopId || NIL_UUID;
+    container.innerHTML = loading;
+    const [{ data: products }, number] = await Promise.all([
+      supabase.from('products').select('id, name, barcode').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
+      peekDocNumber(globalState.activeShopId, 'AUD'),
+    ]);
+    const chosen = new Set();
+    container.innerHTML = `
+      ${docHeader({ title: 'Start a stock count', backHref: BASE })}
+      <div class="doc-card"><div class="doc-grid">
+        <div class="form-group"><label>Count number</label><input type="text" id="f-number" value="${esc(number)}" maxlength="40" title="Suggested automatically - you can edit it" /></div>
+        <div class="form-group" style="grid-column:span 2;"><label>Notes</label><input type="text" id="f-notes" placeholder="e.g. Monthly full count, Aisle 3 only" /></div>
+      </div></div>
+      <div class="doc-card"><h4>What will be counted?</h4>
+        <label style="display:block;margin-bottom:8px;"><input type="radio" name="scope" value="all" checked /> All active products (${(products || []).length})</label>
+        <label style="display:block;"><input type="radio" name="scope" value="pick" /> Only the products I choose</label>
+        <div id="pick-box" style="display:none;margin-top:12px;">
+          <input type="text" class="doc-search" id="pick-search" placeholder="Search products..." />
+          <div id="pick-list" style="max-height:280px;overflow:auto;margin-top:8px;border:1px solid var(--border-subtle);border-radius:8px;"></div>
+          <div style="margin-top:8px;font-size:.8125rem;color:var(--text-muted);"><span id="pick-n">0</span> selected
+            &nbsp;<a href="#" id="pick-all">select shown</a> &nbsp;<a href="#" id="pick-none">clear</a></div>
         </div>
-      `,
-      onSubmit: () => {},
-    });
+        <p style="font-size:.8125rem;color:var(--text-muted);margin:12px 0 0;">The system quantity of each product is saved when you start, so sales made while you count do not disturb the result.</p>
+      </div>
+      <div class="doc-footer"><div></div><div style="display:flex;gap:8px;"><a class="btn btn-outline" href="${BASE}">Cancel</a><button class="btn btn-teal-primary" id="btn-start">Start counting</button></div></div>`;
+    icons();
+    const pickBox = container.querySelector('#pick-box');
+    container.querySelectorAll('input[name=scope]').forEach((r) => (r.onchange = () => { pickBox.style.display = r.value === 'pick' && r.checked ? 'block' : 'none'; if (r.value === 'pick' && r.checked) drawPick(); }));
+    let shown = [];
+    function drawPick() {
+      const t = container.querySelector('#pick-search').value.trim().toLowerCase();
+      shown = (products || []).filter((p) => !t || p.name.toLowerCase().includes(t) || (p.barcode || '').toLowerCase().includes(t)).slice(0, 200);
+      container.querySelector('#pick-list').innerHTML = shown.map((p) => `<label style="display:flex;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border-subtle);font-size:.875rem;">
+        <input type="checkbox" data-id="${p.id}" ${chosen.has(p.id) ? 'checked' : ''} /> <span>${esc(p.name)} <small style="color:var(--text-muted);">${esc(p.barcode || '')}</small></span></label>`).join('')
+        || '<div style="padding:12px;color:var(--text-muted);">No products found.</div>';
+      container.querySelectorAll('#pick-list input').forEach((c) => (c.onchange = () => { c.checked ? chosen.add(c.dataset.id) : chosen.delete(c.dataset.id); container.querySelector('#pick-n').textContent = chosen.size; }));
+      container.querySelector('#pick-n').textContent = chosen.size;
+    }
+    container.querySelector('#pick-search').oninput = drawPick;
+    container.querySelector('#pick-all').onclick = (e) => { e.preventDefault(); shown.forEach((p) => chosen.add(p.id)); drawPick(); };
+    container.querySelector('#pick-none').onclick = (e) => { e.preventDefault(); chosen.clear(); drawPick(); };
+
+    const btn = container.querySelector('#btn-start');
+    btn.onclick = async () => {
+      const pick = container.querySelector('input[name=scope]:checked').value === 'pick';
+      if (pick && !chosen.size) return Toast.error('Choose at least one product, or count all products.');
+      const typed = container.querySelector('#f-number').value.trim();
+      btn.disabled = true;
+      const { data: newId, error } = await supabase.rpc('start_stock_count', {
+        p_shop_id: globalState.activeShopId, p_notes: container.querySelector('#f-notes').value.trim() || null,
+        p_product_ids: pick ? [...chosen] : null, p_number: typed === number ? null : typed });
+      if (error) { btn.disabled = false; return Toast.error(error.code === '23505' ? 'That count number is already used.' : error.message); }
+      Toast.success('Count started. Enter what you count on the shelves.');
+      window.location.hash = `${BASE}?view=detail&id=${newId}`;
+    };
   }
 
-  await loadInventoryAudits();
+  // =========================== DETAIL ===========================
+  async function renderDetail() {
+    container.innerHTML = loading;
+    const { data: audit, error } = await supabase.from('inventory_audits').select('*, profiles(full_name)').eq('id', id).maybeSingle();
+    if (error || !audit) {
+      container.innerHTML = `${docHeader({ title: 'Count not found', backHref: BASE })}<p style="color:var(--color-danger);">${esc(error?.message || 'Not found or no access.')}</p>`;
+      return icons();
+    }
+    const { data: raw } = await supabase.from('inventory_audit_items').select('*, products(name, barcode, cost_price)').eq('audit_id', id).limit(5000);
+    const items = (raw || []).map((i) => ({
+      id: i.id, name: i.products?.name || 'Product', barcode: i.products?.barcode || '', cost: Number(i.products?.cost_price || 0),
+      system: Number(i.system_qty), counted: i.counted_qty == null ? null : Number(i.counted_qty),
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    const open = audit.status === 'in_progress';
+    const variance = (i) => (i.counted == null ? null : i.counted - i.system);
 
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
-  };
+    const summary = () => {
+      const c = items.filter((i) => i.counted != null);
+      const v = c.filter((i) => variance(i) !== 0);
+      const over = v.filter((i) => variance(i) > 0).reduce((t, i) => t + variance(i), 0);
+      const short = v.filter((i) => variance(i) < 0).reduce((t, i) => t + variance(i), 0);
+      const value = v.reduce((t, i) => t + variance(i) * i.cost, 0);
+      return { total: items.length, counted: c.length, variances: v.length, over, short, value };
+    };
+    const summaryCards = () => { const s = summary(); return docMeta([
+      ['Counted', `${s.counted} of ${s.total} products`], ['With variance', s.variances], ['Units over', `+${qtyFmt(s.over)}`],
+      ['Units short', qtyFmt(s.short)], ['Net value (at cost)', money(s.value)]]); };
+
+    // ---------- read-only (completed / cancelled) ----------
+    if (!open) {
+      container.innerHTML = `
+        ${docHeader({ title: esc(audit.audit_number), backHref: BASE, badgeHtml: badge(audit.status),
+          actionsHtml: `<button class="btn btn-outline" id="btn-print">Print</button>` })}
+        ${audit.status === 'cancelled' ? `<div class="doc-banner">This count was cancelled. No stock was changed.</div>` : ''}
+        <div class="doc-card">${docMeta([['Started', fmtDateTime(audit.created_at)], ['Counted by', audit.profiles?.full_name],
+          ['Completed', audit.completed_at ? fmtDateTime(audit.completed_at) : ''], ['Notes', audit.notes]])}</div>
+        ${audit.status === 'completed' ? `<div class="doc-card">${summaryCards()}</div>` : ''}
+        <div class="doc-card"><h4>Products</h4>
+          <label style="font-size:.8125rem;"><input type="checkbox" id="only-var" /> Show only products with a variance</label>
+          <div style="overflow-x:auto;margin-top:8px;"><table class="doc-lines"><thead><tr><th>Product</th><th class="num">System</th><th class="num">Counted</th><th class="num">Variance</th><th class="num">Value</th></tr></thead><tbody id="ro-body"></tbody></table></div></div>`;
+      icons();
+      const draw = () => {
+        const only = container.querySelector('#only-var').checked;
+        container.querySelector('#ro-body').innerHTML = items.filter((i) => !only || (variance(i) || 0) !== 0).map((i) => `<tr>
+          <td><strong>${esc(i.name)}</strong><br><small style="color:var(--text-muted);">${esc(i.barcode)}</small></td><td class="num">${qtyFmt(i.system)}</td>
+          <td class="num">${i.counted == null ? '<span style="color:var(--text-muted);">not counted</span>' : qtyFmt(i.counted)}</td>
+          <td class="num">${varHtml(variance(i))}</td><td class="num">${variance(i) == null ? '-' : money(variance(i) * i.cost)}</td></tr>`).join('');
+      };
+      container.querySelector('#only-var').onchange = draw; draw();
+      container.querySelector('#btn-print').onclick = () => printDocument(`Count ${audit.audit_number}`, `
+        <h2>Stock Count ${esc(audit.audit_number)}</h2><div class="meta"><div>Started: ${esc(fmtDateTime(audit.created_at))}</div><div>Status: ${esc((ST[audit.status] || [audit.status])[0])}</div></div>
+        <table><thead><tr><th>Product</th><th class="r">System</th><th class="r">Counted</th><th class="r">Variance</th></tr></thead><tbody>
+        ${items.map((i) => `<tr><td>${esc(i.name)}</td><td class="r">${qtyFmt(i.system)}</td><td class="r">${i.counted == null ? '-' : qtyFmt(i.counted)}</td><td class="r">${variance(i) == null ? '-' : qtyFmt(variance(i))}</td></tr>`).join('')}</tbody></table>`);
+      return;
+    }
+
+    // ---------- open count: the counting sheet ----------
+    const typed = new Map(items.map((i) => [i.id, i.counted == null ? '' : String(i.counted)])); // what is in the boxes
+    const saved = new Map(typed);                                                                 // what the database has
+    const dirty = () => [...typed].some(([k, v]) => v !== saved.get(k));
+    const apply = () => items.forEach((i) => { const t = typed.get(i.id); i.counted = t === '' ? null : Number(t); });
+    let mode = 'count';
+
+    container.innerHTML = `
+      ${docHeader({ title: esc(audit.audit_number), backHref: BASE, badgeHtml: badge(audit.status),
+        actionsHtml: canManage ? `<button class="btn btn-outline" id="btn-sheet">Print sheet</button><button class="btn btn-outline" id="btn-cancel-count" style="color:var(--color-danger);">Cancel count</button>` : '' })}
+      <div class="doc-card">${docMeta([['Started', fmtDateTime(audit.created_at)], ['Counted by', audit.profiles?.full_name], ['Notes', audit.notes]])}</div>
+      <div id="stage"></div>`;
+    icons();
+    const stage = container.querySelector('#stage');
+    const guard = (e) => { if (dirty() && !confirm('You have counts that are not saved. Leave without saving?')) e.preventDefault(); };
+    container.querySelector('#doc-back-link').addEventListener('click', guard);
+
+    async function save() {
+      const changed = [...typed].filter(([k, v]) => v !== saved.get(k)).map(([k, v]) => ({ item_id: k, qty: v }));
+      if (!changed.length) return true;
+      const { error: err } = await supabase.rpc('save_count_progress', { p_audit_id: id, p_items: changed });
+      if (err) { Toast.error(err.message); return false; }
+      changed.forEach((c) => saved.set(c.item_id, c.qty));
+      return true;
+    }
+
+    function drawSheet() {
+      mode = 'count';
+      stage.innerHTML = `
+        <div class="doc-card" id="sum-card"></div>
+        <div class="doc-card" style="padding:0;">
+          <div class="doc-toolbar">
+            <div class="form-group doc-grow"><label>Find a product (scan a barcode, then Enter)</label><input type="text" id="c-search" placeholder="Name or barcode" /></div>
+            <div class="form-group"><label>Show</label><select id="c-filter"><option value="all">All products</option><option value="blank">Not counted yet</option><option value="var">With variance</option></select></div>
+          </div>
+          <div style="overflow-x:auto;"><table class="doc-lines"><thead><tr><th>Product</th><th class="num">System qty</th><th class="num">Counted</th><th class="num">Variance</th></tr></thead><tbody id="c-body"></tbody></table></div>
+          <div id="c-note" style="padding:8px 16px;font-size:.8125rem;color:var(--text-muted);"></div>
+        </div>
+        <div class="doc-footer"><div style="font-size:.85rem;color:var(--text-muted);">Products left blank are not changed.</div>
+          <div style="display:flex;gap:8px;"><button class="btn btn-outline" id="btn-save">Save progress</button><button class="btn btn-teal-primary" id="btn-review">Review and apply</button></div></div>`;
+      const body = stage.querySelector('#c-body');
+      const refreshSummary = () => { apply(); stage.querySelector('#sum-card').innerHTML = summaryCards(); };
+      function drawRows() {
+        const t = stage.querySelector('#c-search').value.trim().toLowerCase(), f = stage.querySelector('#c-filter').value;
+        const list = items.filter((i) => (!t || i.name.toLowerCase().includes(t) || i.barcode.toLowerCase().includes(t))
+          && (f === 'all' || (f === 'blank' && typed.get(i.id) === '') || (f === 'var' && typed.get(i.id) !== '' && Number(typed.get(i.id)) !== i.system)));
+        const part = list.slice(0, MAX_ROWS);
+        stage.querySelector('#c-note').textContent = list.length > MAX_ROWS ? `Showing the first ${MAX_ROWS} of ${list.length}. Use the search or filter to reach the others.` : `${list.length} product(s)`;
+        body.innerHTML = part.map((i) => `<tr data-id="${i.id}"><td><strong>${esc(i.name)}</strong><br><small style="color:var(--text-muted);">${esc(i.barcode)}</small></td>
+          <td class="num">${qtyFmt(i.system)}</td><td style="width:140px;"><input type="number" class="c-in" min="0" step="any" value="${esc(typed.get(i.id))}" placeholder="-" /></td>
+          <td class="num c-var">${varHtml(typed.get(i.id) === '' ? null : Number(typed.get(i.id)) - i.system)}</td></tr>`).join('');
+        body.querySelectorAll('tr').forEach((tr, n) => {
+          const it = items.find((x) => x.id === tr.dataset.id), inp = tr.querySelector('.c-in');
+          inp.oninput = () => { typed.set(it.id, inp.value); tr.querySelector('.c-var').innerHTML = varHtml(inp.value === '' ? null : Number(inp.value) - it.system); refreshSummary(); };
+          inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); const next = body.querySelectorAll('.c-in')[n + 1]; (next || stage.querySelector('#c-search')).focus(); if (next) next.select(); } };
+        });
+      }
+      stage.querySelector('#c-search').oninput = drawRows;
+      stage.querySelector('#c-search').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); const f = body.querySelector('.c-in'); if (f) { f.focus(); f.select(); } } };
+      stage.querySelector('#c-filter').onchange = drawRows;
+      stage.querySelector('#btn-save').onclick = async (e) => { e.target.disabled = true; if (await save()) Toast.success('Progress saved.'); e.target.disabled = false; };
+      stage.querySelector('#btn-review').onclick = async (e) => {
+        e.target.disabled = true;
+        if (!(await save())) { e.target.disabled = false; return; }
+        e.target.disabled = false; drawReview();
+      };
+      refreshSummary(); drawRows(); stage.querySelector('#c-search').focus();
+    }
+
+    function drawReview() {
+      mode = 'review'; apply();
+      const s = summary(), changes = items.filter((i) => variance(i) != null && variance(i) !== 0);
+      const blank = s.total - s.counted;
+      stage.innerHTML = `
+        <div class="doc-card"><h4>Review before applying</h4>${summaryCards()}
+          ${blank ? `<div class="doc-banner" style="background:#fff4e5;color:#b54708;margin:12px 0 0;">${blank} product(s) were not counted and will stay exactly as they are.</div>` : ''}</div>
+        <div class="doc-card"><h4>Stock that will change (${changes.length})</h4>
+          ${changes.length ? `<div style="overflow-x:auto;"><table class="doc-lines"><thead><tr><th>Product</th><th class="num">System</th><th class="num">Counted</th><th class="num">Change</th><th class="num">Value</th></tr></thead><tbody>
+          ${changes.map((i) => `<tr><td><strong>${esc(i.name)}</strong></td><td class="num">${qtyFmt(i.system)}</td><td class="num">${qtyFmt(i.counted)}</td><td class="num">${varHtml(variance(i))}</td><td class="num">${money(variance(i) * i.cost)}</td></tr>`).join('')}
+          </tbody></table></div>` : '<p style="margin:0;color:var(--text-muted);">Everything counted matches the system. No stock will change.</p>'}
+          <p style="font-size:.8125rem;color:var(--text-muted);margin:12px 0 0;">Each change is the counted quantity minus the system quantity at the start of the count. Sales made while counting are kept.</p></div>
+        <div class="doc-footer"><div></div><div style="display:flex;gap:8px;"><button class="btn btn-outline" id="btn-back-count">Back to counting</button>
+          <button class="btn btn-teal-primary" id="btn-apply" ${s.counted ? '' : 'disabled'}>Apply count and adjust stock</button></div></div>`;
+      stage.querySelector('#btn-back-count').onclick = drawSheet;
+      stage.querySelector('#btn-apply').onclick = (e) => {
+        if (!confirm(`Apply this count? Stock will change for ${changes.length} product(s). This cannot be undone.`)) return;
+        runAction(e.target, () => supabase.rpc('complete_stock_count', { p_audit_id: id }), 'Count applied. Stock has been adjusted.', renderDetail);
+      };
+    }
+
+    const cc = container.querySelector('#btn-cancel-count');
+    if (cc) cc.onclick = () => { if (confirm('Cancel this count? Nothing will change in your stock.')) runAction(cc,
+      () => supabase.from('inventory_audits').update({ status: 'cancelled' }).eq('id', id).eq('status', 'in_progress'), 'Count cancelled.', renderDetail); };
+    const sh = container.querySelector('#btn-sheet');
+    if (sh) sh.onclick = () => printDocument(`Count sheet ${audit.audit_number}`, `
+      <h2>Count sheet ${esc(audit.audit_number)}</h2><div class="meta"><div>Date: ${esc(fmtDateTime(audit.created_at))}</div><div>Counter: ______________</div></div>
+      <table><thead><tr><th>Product</th><th>Barcode</th><th class="r">Counted</th></tr></thead><tbody>
+      ${items.map((i) => `<tr><td>${esc(i.name)}</td><td>${esc(i.barcode)}</td><td class="r" style="width:110px;">&nbsp;</td></tr>`).join('')}</tbody></table>`);
+    drawSheet();
+  }
+
+  if (view === 'new') await renderStart(); else if (view === 'detail' && id) await renderDetail(); else await renderList();
+  return () => cleanups.forEach((fn) => fn && fn());
 }
