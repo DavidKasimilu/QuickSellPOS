@@ -1,288 +1,270 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { peekDocNumber } from '../docNumbers.js';
-import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
+import {
+  esc, money, qtyFmt, ensureDocStyles, docHeader, listToolbar, pager, printDocument, dayStartISO, dayEndISO,
+} from '../components/DocPage.js';
+import { createLineGrid } from '../components/LineGrid.js';
 
-export async function mount(container) {
-  const currency = globalState.preferences?.currency || 'KES';
-  let unsubs = [];
+const BASE = '#goods-received-note';
+const PAGE_SIZE = 25;
 
-  container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Goods Received Notes (GRN)</h3>
-        <span class="badge badge-teal" id="grn-count-badge">0 notes</span>
-      </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-create-grn">
-          <i data-lucide="plus-circle" style="width:16px; height:16px; margin-right:6px;"></i> Create GRN
-        </button>
-      </div>
-    </div>
+export async function mount(container, activeTab, queryParams) {
+  ensureDocStyles();
+  const view = queryParams?.get('view') || 'list';
+  const id = queryParams?.get('id');
+  const cleanups = [];
+  const icons = () => window.lucide && window.lucide.createIcons();
 
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="grn-table-content"></div>
-    </div>
-  `;
+  const statusBadge = (s) => `<span class="doc-status ${s === 'cancelled' ? 'cancelled' : 'posted'}">${s === 'cancelled' ? 'Cancelled' : 'Posted'}</span>`;
+  const canManage = hasRight('inventory.manage');
 
-  document.getElementById('btn-create-grn').onclick = () => openGRNModal();
-
-  async function loadGoodsReceivedNotes() {
-    const tableArea = document.getElementById('grn-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading Goods Received Notes...</p>`;
-
-    let query = supabase
-      .from('goods_received_notes')
-      .select('*, purchase_orders(po_number), suppliers(name), profiles(full_name)')
-      .order('received_at', { ascending: false });
-
-    query = scoped(query);
-
-    const { data: grns, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('grn-count-badge');
-    if (countBadge) countBadge.textContent = `${grns?.length || 0} notes`;
-
-    renderDataTable({
-      targetId: 'grn-table-content',
-      columns: [
-        { label: 'GRN Number', key: 'grn_number', render: (val) => `<strong>${val}</strong>` },
-        { label: 'PO Reference', key: 'purchase_orders', render: (po) => po?.po_number ? `<code>${po.po_number}</code>` : '-' },
-        { label: 'Supplier', key: 'suppliers', render: (sup) => sup?.name || 'General Supplier' },
-        { label: 'Delivery Note #', key: 'delivery_note_no', render: (dn) => dn || '-' },
-        { label: 'Received By', key: 'profiles', render: (p) => p?.full_name || 'Staff' },
-        { label: 'Received Date', key: 'received_at', render: (d) => new Date(d).toLocaleString() },
-      ],
-      data: grns || [],
-      actionLabel: 'View',
-      onRowClick: (id) => { const item = (grns || []).find((x) => x.id === id); if (item) openGRNDetailsModal(item); },
-      onAction: (action, id) => {
-        const item = grns.find((g) => g.id === id);
-        if (action === 'edit' && item) openGRNDetailsModal(item);
-        else if (action === 'delete' && item) deleteGRN(item.id);
-      },
-    });
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Delete GRN
-  async function deleteGRN(grnId) {
-    if (!confirm('Are you sure you want to delete this Goods Received Note? Associated items will also be removed.')) return;
-
-    await supabase.from('grn_items').delete().eq('grn_id', grnId);
-    
-    const { error } = await supabase.from('goods_received_notes').delete().eq('id', grnId);
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success('GRN record deleted.');
-      await loadGoodsReceivedNotes();
-    }
-  }
-
-  // Create GRN Modal
-  async function openGRNModal() {
-    const [{ data: pos }, { data: suppliers }, { data: products }] = await Promise.all([
-      supabase.from('purchase_orders').select('id, po_number, supplier_id').eq('shop_id', globalState.activeShopId),
-      supabase.from('suppliers').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).order('name'),
-      supabase.from('products').select('id, name, cost_price').eq('shop_id', globalState.activeShopId || NIL_UUID).eq('is_active', true).order('name')
-    ]);
-
-    const poOpts = `<option value="">-- Direct Receipt (No PO) --</option>` + 
-      (pos || []).map((po) => `<option value="${po.id}">${po.po_number}</option>`).join('');
-
-    const supplierOpts = (suppliers || []).map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const grnNumber = await peekDocNumber(globalState.activeShopId, 'GRN');
-
-    Modal.open({
-      title: 'Issue Goods Received Note (GRN)',
-      content: `
-        <form id="form-create-grn" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>GRN Number</label>
-              <input type="text" name="grn_number" value="${grnNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Purchase Order (Optional)</label>
-              <select name="po_id">${poOpts}</select>
-            </div>
-          </div>
-
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>Supplier</label>
-              <select name="supplier_id" required>${supplierOpts}</select>
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Delivery Note #</label>
-              <input type="text" name="delivery_note_no" placeholder="e.g. DN-9011" />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Inspection Notes</label>
-            <input type="text" name="notes" placeholder="e.g. Goods inspected and confirmed intact" />
-          </div>
-
-          <hr style="margin:8px 0; border:0; border-top:1px solid var(--border-subtle);" />
-          <h4 style="margin:0; font-size:0.9rem;">Received Items</h4>
-
-          <div id="grn-items-container" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="grn-item-row" style="display:flex; gap:8px; align-items:center;">
-              <select class="grn-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="grn-qty-input" placeholder="Qty Received" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="grn-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-            </div>
-          </div>
-
-          <button type="button" class="btn btn-outline btn-sm" id="btn-add-grn-row" style="align-self:flex-start;">+ Add Another Item</button>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:12px;">Confirm & Stock Up Inventory</button>
-        </form>
-      `,
-      onOpen: () => {
-        const rowContainer = document.getElementById('grn-items-container');
-        const addRowBtn = document.getElementById('btn-add-grn-row');
-
-        if (addRowBtn && rowContainer) {
-          addRowBtn.onclick = () => {
-            const newRow = document.createElement('div');
-            newRow.className = 'grn-item-row';
-            newRow.style.cssText = 'display:flex; gap:8px; align-items:center; margin-top:6px;';
-            newRow.innerHTML = `
-              <select class="grn-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}" data-cost="${p.cost_price}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="grn-qty-input" placeholder="Qty Received" min="1" value="1" required style="flex:1;" />
-              <input type="number" step="0.01" class="grn-cost-input" placeholder="Unit Cost" value="${products[0]?.cost_price || 0}" required style="flex:1;" />
-              <button type="button" class="btn btn-outline btn-sm text-danger btn-remove-row" style="padding:4px 8px;">&times;</button>
-            `;
-            
-            newRow.querySelector('.btn-remove-row').onclick = () => newRow.remove();
-            rowContainer.appendChild(newRow);
-          };
-        }
-      },
-      onSubmit: async (fd) => {
-        const rows = document.querySelectorAll('.grn-item-row');
-        const lineItems = [];
-
-        rows.forEach((r) => {
-          const prodId = r.querySelector('.grn-prod-select').value;
-          const qty = parseFloat(r.querySelector('.grn-qty-input').value) || 0;
-          const unitCost = parseFloat(r.querySelector('.grn-cost-input').value) || 0;
-
-          lineItems.push({
-            product_id: prodId,
-            quantity_received: qty,
-            unit_cost: unitCost,
-          });
-        });
-
-        const grnPayload = {
-          shop_id: globalState.activeShopId,
-          grn_number: (fd.grn_number || '').trim() === grnNumber ? null : (fd.grn_number || '').trim(),
-          po_id: fd.po_id || null,
-          supplier_id: fd.supplier_id,
-          delivery_note_no: fd.delivery_note_no || null,
-          notes: fd.notes || null,
-          received_by: globalState.user?.id,
-          received_at: new Date().toISOString(),
-        };
-
-        const { data: grnRes, error: grnErr } = await supabase
-          .from('goods_received_notes')
-          .insert([grnPayload])
-          .select()
-          .single();
-
-        if (grnErr) {
-          Toast.error(grnErr.message);
-          return;
-        }
-
-        if (lineItems.length > 0 && grnRes) {
-          const itemsPayload = lineItems.map((item) => ({
-            ...item,
-            grn_id: grnRes.id,
-          }));
-
-          // Stock is added by the database (trigger on grn_items) in the same step as the lines.
-          const { error: itemsErr } = await supabase.from('grn_items').insert(itemsPayload);
-          if (itemsErr) {
-            await supabase.from('goods_received_notes').delete().eq('id', grnRes.id);
-            Toast.error(itemsErr.message);
-            return;
-          }
-        }
-
-        Toast.success('GRN recorded and inventory stocked up.');
-        await loadGoodsReceivedNotes();
-      },
-    });
-  }
-
-  // View GRN Line Items Modal
-  async function openGRNDetailsModal(grn) {
-    const { data: items } = await supabase
-      .from('grn_items')
-      .select('*, products(name)')
-      .eq('grn_id', grn.id);
-
-    const itemsListHtml = (items || []).map((i) => `
-      <tr>
-        <td><strong>${i.products?.name || 'Product'}</strong></td>
-        <td>${i.quantity_received}</td>
-        <td>${Number(i.unit_cost).toLocaleString()} ${currency}</td>
-        <td style="text-align:right;"><strong>${(Number(i.quantity_received) * Number(i.unit_cost)).toLocaleString()} ${currency}</strong></td>
-      </tr>
-    `).join('');
-
-    Modal.open({
-      title: `Goods Received Note: ${grn.grn_number}`,
-      content: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          ${docMeta([['GRN #', grn.grn_number], ['Received', fmtDateTime(grn.received_at)], ['Received by', grn.profiles?.full_name], ['Purchase order', grn.purchase_orders?.po_number], ['Notes', grn.notes], ['Total cost', `${sum(items, (i) => i.quantity_received * i.unit_cost).toLocaleString()} ${currency}`]])}
-          <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
-            <span>Supplier: <strong>${grn.suppliers?.name || 'Supplier'}</strong></span>
-            <span>Delivery Note #: <strong>${grn.delivery_note_no || 'N/A'}</strong></span>
-          </div>
-
-          <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-            <thead>
-              <tr>
-                <th>Product</th>
-                <th>Qty Received</th>
-                <th>Unit Cost</th>
-                <th style="text-align:right;">Total Cost</th>
-              </tr>
-            </thead>
-            <tbody>${itemsListHtml || '<tr><td colspan="4">No line items</td></tr>'}</tbody>
-          </table>
+  // =========================== LIST ===========================
+  async function renderList() {
+    container.innerHTML = `
+      <div class="doc-head">
+        <h3 class="doc-title">Goods Received Notes (GRN) <span class="badge badge-teal" id="grn-count">0</span></h3>
+        <div class="doc-actions">
+          ${canManage ? `<a class="btn btn-teal-primary" href="${BASE}?view=new"><i data-lucide="plus-circle" style="width:16px;height:16px;margin-right:6px;"></i> New GRN</a>` : ''}
         </div>
-      `,
-      onSubmit: () => {},
+      </div>
+      <div class="chart-box" style="padding:0;">
+        <div id="grn-toolbar"></div>
+        <div style="overflow-x:auto;"><div id="grn-table"></div></div>
+        <div id="grn-pager"></div>
+      </div>`;
+    icons();
+
+    const { data: suppliers } = await supabase.from('suppliers').select('id, name')
+      .eq('shop_id', globalState.activeShopId || NIL_UUID).order('name');
+    let page = 0;
+    const tb = listToolbar(container.querySelector('#grn-toolbar'), {
+      searchPlaceholder: 'GRN number or delivery note #',
+      selects: [
+        { key: 'supplier', label: 'Supplier', options: [['', 'All suppliers'], ...(suppliers || []).map((s) => [s.id, s.name])] },
+        { key: 'status', label: 'Status', options: [['', 'All'], ['posted', 'Posted'], ['cancelled', 'Cancelled']] },
+      ],
+      onChange: () => { page = 0; load(); },
     });
+
+    async function load() {
+      const f = tb.getValues();
+      const tableEl = container.querySelector('#grn-table');
+      tableEl.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+      let q = supabase.from('goods_received_notes')
+        .select('*, purchase_orders(po_number), suppliers(name), profiles(full_name)', { count: 'exact' })
+        .order('received_at', { ascending: false });
+      q = scoped(q);
+      if (f.search) { const s = f.search.replace(/[%,()*]/g, ' ').trim(); if (s) q = q.or(`grn_number.ilike.%${s}%,delivery_note_no.ilike.%${s}%`); }
+      if (f.supplier) q = q.eq('supplier_id', f.supplier);
+      if (f.status) q = q.eq('status', f.status);
+      if (f.from) q = q.gte('received_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('received_at', dayEndISO(f.to));
+      q = q.range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px;color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+
+      // totals per GRN (separate query: does not depend on a foreign key being declared)
+      const totals = {};
+      if (rows?.length) {
+        const { data: items } = await supabase.from('grn_items').select('grn_id, quantity_received, unit_cost').in('grn_id', rows.map((r) => r.id));
+        (items || []).forEach((i) => { totals[i.grn_id] = (totals[i.grn_id] || 0) + Number(i.quantity_received) * Number(i.unit_cost); });
+      }
+      container.querySelector('#grn-count').textContent = count ?? 0;
+      const open = (rid) => { window.location.hash = `${BASE}?view=detail&id=${rid}`; };
+      renderDataTable({
+        targetId: 'grn-table',
+        columns: [
+          { label: 'GRN #', key: 'grn_number', render: (v) => `<strong>${esc(v)}</strong>` },
+          { label: 'Date', key: 'received_at', render: (d) => fmtDateTime(d) },
+          { label: 'Supplier', key: 'suppliers', render: (s) => esc(s?.name || '-') },
+          { label: 'PO', key: 'purchase_orders', render: (p) => (p?.po_number ? `<code>${esc(p.po_number)}</code>` : '-') },
+          { label: 'Delivery note', key: 'delivery_note_no', render: (v) => esc(v || '-') },
+          { label: 'Received by', key: 'profiles', render: (p) => esc(p?.full_name || '-') },
+          { label: 'Total', key: 'id', align: 'right', render: (rid) => money(totals[rid] || 0) },
+          { label: 'Status', key: 'status', render: (s) => statusBadge(s) },
+        ],
+        data: rows || [],
+        actionLabel: 'View',
+        onRowClick: open,
+        onAction: (a, rid) => open(rid),
+      });
+      pager(container.querySelector('#grn-pager'), { page, pageSize: PAGE_SIZE, total: count || 0, onPage: (p) => { page = p; load(); } });
+    }
+    await load();
   }
 
-  await loadGoodsReceivedNotes();
+  // =========================== NEW (editor) ===========================
+  async function renderEditor() {
+    if (!canManage) { window.location.hash = BASE; return; }
+    const shopId = globalState.activeShopId || NIL_UUID;
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const [{ data: suppliers }, { data: pos }, { data: products }, { data: inv }, grnNumber] = await Promise.all([
+      supabase.from('suppliers').select('id, name').eq('shop_id', shopId).order('name'),
+      supabase.from('purchase_orders').select('id, po_number, supplier_id').eq('shop_id', shopId).order('created_at', { ascending: false }).limit(200),
+      supabase.from('products').select('id, name, sku, barcode, cost_price, retail_price').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
+      supabase.from('inventory').select('product_id, quantity_on_hand').eq('shop_id', shopId).limit(10000),
+      peekDocNumber(globalState.activeShopId, 'GRN'),
+    ]);
+    const onHand = new Map((inv || []).map((r) => [r.product_id, Number(r.quantity_on_hand || 0)]));
+    const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
-  };
+    container.innerHTML = `
+      ${docHeader({ title: 'New Goods Received Note', backHref: BASE })}
+      <div class="doc-card">
+        <div class="doc-grid">
+          <div class="form-group"><label>GRN number</label><input type="text" id="f-number" value="${esc(grnNumber)}" maxlength="40" title="Suggested automatically - you can edit it" /></div>
+          <div class="form-group"><label>Date received</label><input type="datetime-local" id="f-date" value="${nowLocal}" /></div>
+          <div class="form-group"><label>Supplier *</label>
+            <select id="f-supplier"><option value="">Select supplier...</option>${(suppliers || []).map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+          <div class="form-group"><label>Purchase order (optional)</label>
+            <select id="f-po"><option value="">Direct receipt (no PO)</option>${(pos || []).map((p) => `<option value="${p.id}" data-sup="${p.supplier_id || ''}">${esc(p.po_number)}</option>`).join('')}</select></div>
+          <div class="form-group"><label>Delivery note #</label><input type="text" id="f-dn" placeholder="e.g. DN-9011" /></div>
+          <div class="form-group"><label>Notes</label><input type="text" id="f-notes" placeholder="e.g. Goods inspected and intact" /></div>
+        </div>
+      </div>
+      <div class="doc-card"><h4>Items received</h4><div id="grid"></div></div>
+      <div class="doc-footer">
+        <div id="foot-totals" style="font-size:.9rem;"></div>
+        <div style="display:flex;gap:8px;">
+          <a class="btn btn-outline" href="${BASE}" id="btn-cancel">Cancel</a>
+          <button class="btn btn-teal-primary" id="btn-save">Post GRN and add stock</button>
+        </div>
+      </div>`;
+    icons();
+
+    const grid = createLineGrid({
+      container: container.querySelector('#grid'), products: products || [], onHand,
+      qtyLabel: 'Qty received', costLabel: 'Unit cost',
+      onChange: () => {
+        const t = grid.totals();
+        container.querySelector('#foot-totals').innerHTML = `<strong>${qtyFmt(t.units)}</strong> units &nbsp;|&nbsp; Total cost <strong>${money(t.amount)}</strong>`;
+      },
+    });
+    container.querySelector('#foot-totals').innerHTML = 'No items yet';
+    grid.focusSearch();
+
+    // choosing a PO fills the supplier
+    container.querySelector('#f-po').onchange = (e) => {
+      const sup = e.target.selectedOptions[0]?.dataset.sup;
+      if (sup) container.querySelector('#f-supplier').value = sup;
+    };
+    // leaving with unsaved lines asks first
+    const guard = (e) => { if (grid.isDirty() && !confirm('Discard this GRN? Nothing has been saved yet.')) e.preventDefault(); };
+    container.querySelector('#doc-back-link').addEventListener('click', guard);
+    container.querySelector('#btn-cancel').addEventListener('click', guard);
+
+    const saveBtn = container.querySelector('#btn-save');
+    saveBtn.onclick = async () => {
+      const supplierId = container.querySelector('#f-supplier').value;
+      if (!supplierId) return Toast.error('Select the supplier.');
+      const errs = grid.validate();
+      if (errs.length) return Toast.error(errs[0]);
+
+      saveBtn.disabled = true; saveBtn.textContent = 'Posting...';
+      const typed = container.querySelector('#f-number').value.trim();
+      const dateVal = container.querySelector('#f-date').value;
+      const { data: grn, error } = await supabase.from('goods_received_notes').insert([{
+        shop_id: globalState.activeShopId,
+        grn_number: typed === grnNumber ? null : typed, // unchanged -> database assigns the real next number
+        po_id: container.querySelector('#f-po').value || null,
+        supplier_id: supplierId,
+        delivery_note_no: container.querySelector('#f-dn').value.trim() || null,
+        notes: container.querySelector('#f-notes').value.trim() || null,
+        received_by: globalState.user?.id,
+        received_at: dateVal ? new Date(dateVal).toISOString() : new Date().toISOString(),
+      }]).select().single();
+      if (error) {
+        saveBtn.disabled = false; saveBtn.textContent = 'Post GRN and add stock';
+        return Toast.error(error.code === '23505' ? 'That GRN number is already used. Change it or clear it to get the next one.' : error.message);
+      }
+      // stock is added by the database for each line (trigger) - same step, with ledger entries
+      const { error: itemsErr } = await supabase.from('grn_items').insert(grid.getLines().map((l) => ({
+        grn_id: grn.id, product_id: l.product_id, quantity_received: l.quantity, unit_cost: l.unit_cost,
+      })));
+      if (itemsErr) {
+        await supabase.from('goods_received_notes').delete().eq('id', grn.id);
+        saveBtn.disabled = false; saveBtn.textContent = 'Post GRN and add stock';
+        return Toast.error(itemsErr.message);
+      }
+      Toast.success(`${grn.grn_number} posted and stock updated.`);
+      window.location.hash = `${BASE}?view=detail&id=${grn.id}`;
+    };
+  }
+
+  // =========================== DETAIL ===========================
+  async function renderDetail() {
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const { data: grn, error } = await supabase.from('goods_received_notes')
+      .select('*, purchase_orders(po_number), suppliers(name), profiles(full_name)').eq('id', id).maybeSingle();
+    if (error || !grn) {
+      container.innerHTML = `${docHeader({ title: 'GRN not found', backHref: BASE })}<p style="color:var(--color-danger);">${esc(error?.message || 'This GRN does not exist or you do not have access.')}</p>`;
+      return icons();
+    }
+    const [{ data: items }, { data: ledger }] = await Promise.all([
+      supabase.from('grn_items').select('*, products(name, sku)').eq('grn_id', id),
+      supabase.from('inventory_transactions').select('product_id, balance_after, transaction_type').eq('doc_id', id).eq('transaction_type', 'purchase'),
+    ]);
+    const after = new Map((ledger || []).map((r) => [r.product_id, r.balance_after]));
+    const status = grn.status || 'posted';
+    const total = (items || []).reduce((t, i) => t + Number(i.quantity_received) * Number(i.unit_cost), 0);
+    const units = (items || []).reduce((t, i) => t + Number(i.quantity_received), 0);
+    const cancellable = status !== 'cancelled' && canManage;
+
+    container.innerHTML = `
+      ${docHeader({
+        title: esc(grn.grn_number), backHref: BASE, badgeHtml: statusBadge(status),
+        actionsHtml: `<button class="btn btn-outline" id="btn-print"><i data-lucide="printer" style="width:16px;height:16px;margin-right:6px;"></i> Print</button>
+                      ${cancellable ? `<button class="btn btn-outline" id="btn-cancel-grn" style="color:var(--color-danger);">Cancel GRN</button>` : ''}`,
+      })}
+      ${status === 'cancelled' ? `<div class="doc-banner">Cancelled ${grn.cancelled_at ? fmtDateTime(grn.cancelled_at) : ''}${grn.cancel_reason ? ` - ${esc(grn.cancel_reason)}` : ''}. The stock it added was removed again.</div>` : ''}
+      <div class="doc-card">${docMeta([
+        ['Supplier', grn.suppliers?.name], ['Received', fmtDateTime(grn.received_at)], ['Received by', grn.profiles?.full_name],
+        ['Purchase order', grn.purchase_orders?.po_number], ['Delivery note', grn.delivery_note_no], ['Notes', grn.notes],
+      ])}</div>
+      <div class="doc-card"><h4>Items</h4>
+        <div style="overflow-x:auto;"><table class="doc-lines">
+          <thead><tr><th>#</th><th>Product</th><th class="num">Qty received</th><th class="num">Unit cost</th><th class="num">Line total</th><th class="num">Stock after</th></tr></thead>
+          <tbody>${(items || []).map((i, n) => `
+            <tr><td>${n + 1}</td><td><strong>${esc(i.products?.name || 'Product')}</strong>${i.products?.sku ? `<br><small style="color:var(--text-muted);">${esc(i.products.sku)}</small>` : ''}</td>
+            <td class="num">${qtyFmt(i.quantity_received)}</td><td class="num">${money(i.unit_cost)}</td>
+            <td class="num">${money(i.quantity_received * i.unit_cost)}</td><td class="num">${after.has(i.product_id) ? qtyFmt(after.get(i.product_id)) : '-'}</td></tr>`).join('')}
+          </tbody>
+          <tfoot><tr><td colspan="2">${(items || []).length} item(s)</td><td class="num">${qtyFmt(units)}</td><td></td><td class="num">${money(total)}</td><td></td></tr></tfoot>
+        </table></div>
+      </div>`;
+    icons();
+
+    container.querySelector('#btn-print').onclick = () => printDocument(`GRN ${grn.grn_number}`, `
+      <h2>Goods Received Note ${esc(grn.grn_number)}</h2>
+      <div class="meta"><div>Supplier: ${esc(grn.suppliers?.name || '-')}</div><div>Date: ${esc(fmtDateTime(grn.received_at))}</div>
+      <div>Delivery note: ${esc(grn.delivery_note_no || '-')}</div><div>PO: ${esc(grn.purchase_orders?.po_number || '-')}</div>
+      <div>Received by: ${esc(grn.profiles?.full_name || '-')}</div><div>Status: ${esc(status)}</div></div>
+      <table><thead><tr><th>#</th><th>Product</th><th class="r">Qty</th><th class="r">Unit cost</th><th class="r">Total</th></tr></thead><tbody>
+      ${(items || []).map((i, n) => `<tr><td>${n + 1}</td><td>${esc(i.products?.name || '')}</td><td class="r">${qtyFmt(i.quantity_received)}</td><td class="r">${money(i.unit_cost)}</td><td class="r">${money(i.quantity_received * i.unit_cost)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td colspan="2">Total</td><td class="r">${qtyFmt(units)}</td><td></td><td class="r">${money(total)}</td></tr></tfoot></table>
+      ${grn.notes ? `<p>Notes: ${esc(grn.notes)}</p>` : ''}`);
+
+    const cancelBtn = container.querySelector('#btn-cancel-grn');
+    if (cancelBtn) cancelBtn.onclick = async () => {
+      const reason = prompt('Why is this GRN being cancelled? The stock it added will be removed again.');
+      if (reason === null) return;
+      cancelBtn.disabled = true;
+      const { error: err } = await supabase.rpc('cancel_grn', { p_grn_id: id, p_reason: reason.trim() || null });
+      if (err) { cancelBtn.disabled = false; return Toast.error(err.message); }
+      Toast.success('GRN cancelled and stock reversed.');
+      renderDetail();
+    };
+  }
+
+  if (view === 'new') await renderEditor();
+  else if (view === 'detail' && id) await renderDetail();
+  else await renderList();
+
+  return () => cleanups.forEach((fn) => fn && fn());
 }
