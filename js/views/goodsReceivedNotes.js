@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { peekDocNumber } from '../docNumbers.js';
 import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
@@ -103,7 +104,7 @@ export async function mount(container) {
       (pos || []).map((po) => `<option value="${po.id}">${po.po_number}</option>`).join('');
 
     const supplierOpts = (suppliers || []).map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const grnNumber = `GRN-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const grnNumber = await peekDocNumber(globalState.activeShopId, 'GRN');
 
     Modal.open({
       title: 'Issue Goods Received Note (GRN)',
@@ -112,7 +113,7 @@ export async function mount(container) {
           <div class="form-row" style="display:flex; gap:12px;">
             <div class="form-group" style="flex:1;">
               <label>GRN Number</label>
-              <input type="text" name="grn_number" value="${grnNumber}" readonly class="input-disabled" />
+              <input type="text" name="grn_number" value="${grnNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
             </div>
             <div class="form-group" style="flex:1;">
               <label>Purchase Order (Optional)</label>
@@ -195,7 +196,7 @@ export async function mount(container) {
 
         const grnPayload = {
           shop_id: globalState.activeShopId,
-          grn_number: fd.grn_number,
+          grn_number: (fd.grn_number || '').trim() === grnNumber ? null : (fd.grn_number || '').trim(),
           po_id: fd.po_id || null,
           supplier_id: fd.supplier_id,
           delivery_note_no: fd.delivery_note_no || null,

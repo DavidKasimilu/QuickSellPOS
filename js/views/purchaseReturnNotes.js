@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { peekDocNumber } from '../docNumbers.js';
 import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
@@ -114,7 +115,7 @@ export async function mount(container) {
     }
 
     const supplierOpts = suppliers.map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const prnNumber = `PRN-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const prnNumber = await peekDocNumber(globalState.activeShopId, 'PRN');
 
     Modal.open({
       title: 'Issue Purchase Return Note (PRN)',
@@ -123,7 +124,7 @@ export async function mount(container) {
           <div class="form-row" style="display:flex; gap:12px;">
             <div class="form-group" style="flex:1;">
               <label>PRN Number</label>
-              <input type="text" name="prn_number" value="${prnNumber}" readonly class="input-disabled" />
+              <input type="text" name="prn_number" value="${prnNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
             </div>
             <div class="form-group" style="flex:1;">
               <label>Target Supplier</label>
@@ -195,7 +196,7 @@ export async function mount(container) {
 
         const prnPayload = {
           shop_id: globalState.activeShopId,
-          prn_number: fd.prn_number,
+          prn_number: (fd.prn_number || '').trim() === prnNumber ? null : (fd.prn_number || '').trim(),
           supplier_id: fd.supplier_id,
           return_reason: fd.return_reason || null,
           status: 'draft',

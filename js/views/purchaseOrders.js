@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { peekDocNumber } from '../docNumbers.js';
 import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped, NIL_UUID } from '../tenant.js';
 
@@ -119,7 +120,7 @@ export async function mount(container) {
     }
 
     const supplierOpts = suppliers.map((s) => `<option value="${s.id}">${s.name}</option>`).join('');
-    const poNumber = `PO-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const poNumber = await peekDocNumber(globalState.activeShopId, 'PO');
 
     Modal.open({
       title: 'Create Purchase Order (PO)',
@@ -128,7 +129,7 @@ export async function mount(container) {
           <div class="form-row" style="display:flex; gap:12px;">
             <div class="form-group" style="flex:1;">
               <label>PO Number</label>
-              <input type="text" name="po_number" value="${poNumber}" readonly class="input-disabled" />
+              <input type="text" name="po_number" value="${poNumber}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
             </div>
             <div class="form-group" style="flex:1;">
               <label>Select Supplier</label>
@@ -204,7 +205,7 @@ export async function mount(container) {
 
         const poPayload = {
           shop_id: globalState.activeShopId,
-          po_number: fd.po_number,
+          po_number: (fd.po_number || '').trim() === poNumber ? null : (fd.po_number || '').trim(),
           supplier_id: fd.supplier_id,
           notes: fd.notes || null,
           total_amount: totalAmount,

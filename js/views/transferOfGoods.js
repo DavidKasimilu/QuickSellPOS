@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { peekDocNumber } from '../docNumbers.js';
 import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { NIL_UUID } from '../tenant.js';
 
@@ -123,7 +124,7 @@ export async function mount(container) {
       `<option value="${s.id}" ${globalState.activeShopId !== s.id ? 'selected' : ''}>${s.name}</option>`
     ).join('');
 
-    const transferNo = `TOG-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const transferNo = await peekDocNumber(globalState.activeShopId, 'TOG');
 
     Modal.open({
       title: 'Initiate Goods Transfer (TOG)',
@@ -131,7 +132,7 @@ export async function mount(container) {
         <form id="form-create-tog" style="display:flex; flex-direction:column; gap:12px;">
           <div class="form-group">
             <label>Transfer Reference #</label>
-            <input type="text" name="transfer_number" value="${transferNo}" readonly class="input-disabled" />
+            <input type="text" name="transfer_number" value="${transferNo}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
           </div>
 
           <div class="form-row" style="display:flex; gap:12px;">
@@ -200,7 +201,7 @@ export async function mount(container) {
         });
 
         const togPayload = {
-          transfer_number: fd.transfer_number,
+          transfer_number: (fd.transfer_number || '').trim() === transferNo ? null : (fd.transfer_number || '').trim(),
           source_shop_id: fd.source_shop_id,
           target_shop_id: fd.target_shop_id,
           status: 'pending',

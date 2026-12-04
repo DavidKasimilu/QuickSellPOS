@@ -3,6 +3,7 @@ import { globalState } from '../state.js';
 import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { peekDocNumber } from '../docNumbers.js';
 import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
 import { scoped } from '../tenant.js';
 
@@ -113,7 +114,7 @@ export async function mount(container) {
       return;
     }
 
-    const auditNo = `AUD-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const auditNo = await peekDocNumber(globalState.activeShopId, 'AUD');
 
     const rowsHtml = inventoryData.map((item) => `
       <tr class="audit-count-row" data-prod-id="${item.product_id}" data-system-qty="${item.quantity_on_hand || 0}">
@@ -135,7 +136,7 @@ export async function mount(container) {
         <form id="form-create-audit" style="display:flex; flex-direction:column; gap:12px;">
           <div class="form-group">
             <label>Audit Number</label>
-            <input type="text" name="audit_number" value="${auditNo}" readonly class="input-disabled" />
+            <input type="text" name="audit_number" value="${auditNo}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
           </div>
 
           <div class="form-group">
@@ -203,7 +204,7 @@ export async function mount(container) {
 
         const auditPayload = {
           shop_id: globalState.activeShopId,
-          audit_number: fd.audit_number,
+          audit_number: (fd.audit_number || '').trim() === auditNo ? null : (fd.audit_number || '').trim(),
           notes: fd.notes || null,
           status: 'completed',
           initiated_by: globalState.user?.id,
