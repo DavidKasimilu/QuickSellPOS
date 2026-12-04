@@ -1,358 +1,272 @@
 import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
-import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { hasRight } from '../components/permissions.js';
 import { peekDocNumber } from '../docNumbers.js';
-import { docMeta, fmtDateTime, sum } from '../components/DocMeta.js';
-import { NIL_UUID } from '../tenant.js';
+import { docMeta, fmtDateTime } from '../components/DocMeta.js';
+import { scoped, NIL_UUID } from '../tenant.js';
+import {
+  esc, qtyFmt, ensureDocStyles, docHeader, listToolbar, pager, printDocument, dayStartISO, dayEndISO,
+} from '../components/DocPage.js';
+import { createLineGrid } from '../components/LineGrid.js';
 
-export async function mount(container) {
-  let unsubs = [];
+const BASE = '#transfer-of-goods';
+const PAGE_SIZE = 25;
+// database status -> label + colour
+const ST = {
+  pending: ['Draft', 'draft'], in_transit: ['In transit', 'transit'],
+  completed: ['Received', 'posted'], cancelled: ['Cancelled', 'cancelled'],
+};
+const badge = (s) => { const [l, c] = ST[s] || [s, 'draft']; return `<span class="doc-status ${c}">${l}</span>`; };
 
-  container.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; flex-wrap:wrap; gap:12px;">
-      <div style="display:flex; align-items:center; gap:12px;">
-        <h3 style="margin:0; font-size:1.25rem; font-weight:600;">Transfer of Goods (TOG)</h3>
-        <span class="badge badge-teal" id="tog-count-badge">0 transfers</span>
-      </div>
-      <div>
-        <button class="btn btn-teal-primary" id="btn-create-tog">
-          <i data-lucide="arrow-right-left" style="width:16px; height:16px; margin-right:6px;"></i> Initiate Goods Transfer
-        </button>
-      </div>
-    </div>
+export async function mount(container, activeTab, queryParams) {
+  ensureDocStyles();
+  const view = queryParams?.get('view') || 'list';
+  const id = queryParams?.get('id');
+  const cleanups = [];
+  const icons = () => window.lucide && window.lucide.createIcons();
+  const canManage = hasRight('inventory.manage');
+  const activeShop = globalState.activeShopId;
 
-    <div class="chart-box" style="padding:0; overflow-x:auto;">
-      <div id="tog-table-content"></div>
-    </div>
-  `;
-
-  document.getElementById('btn-create-tog').onclick = () => openStockTransferModal();
-
-  async function loadStockTransfers() {
-    const tableArea = document.getElementById('tog-table-content');
-    if (!tableArea) return;
-
-    tableArea.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading Stock Transfers log...</p>`;
-
-    let query = supabase
-      .from('stock_transfers')
-      .select('*, source_shop:shops!source_shop_id(name), target_shop:shops!target_shop_id(name), profiles(full_name)')
-      .order('created_at', { ascending: false });
-
-    {
-      const sid = globalState.activeShopId || NIL_UUID;
-      query = query.or(`source_shop_id.eq.${sid},target_shop_id.eq.${sid}`);
-    }
-
-    const { data: transfers, error } = await query;
-
-    if (error) {
-      tableArea.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    const countBadge = document.getElementById('tog-count-badge');
-    if (countBadge) countBadge.textContent = `${transfers?.length || 0} transfers`;
-
-    renderDataTable({
-      targetId: 'tog-table-content',
-      columns: [
-        { label: 'Transfer #', key: 'transfer_number', render: (val) => `<strong>${val}</strong>` },
-        { label: 'Origin Branch', key: 'source_shop', render: (s) => s?.name || 'Main Branch' },
-        { label: 'Destination Branch', key: 'target_shop', render: (s) => s?.name || 'Branch Store' },
-        { 
-          label: 'Status', 
-          key: 'status', 
-          render: (st) => {
-            const status = (st || 'pending').toLowerCase();
-            let badgeClass = 'badge';
-            if (status === 'completed') badgeClass = 'badge badge-teal';
-            else if (status === 'cancelled') badgeClass = 'badge text-danger';
-            return `<span class="${badgeClass}">${status.toUpperCase()}</span>`;
-          } 
-        },
-        { label: 'Initiated By', key: 'profiles', render: (p) => p?.full_name || 'Staff' },
-        { label: 'Created Date', key: 'created_at', render: (d) => new Date(d).toLocaleDateString() },
-      ],
-      data: transfers || [],
-      actionLabel: 'View',
-      onRowClick: (id) => { const item = (transfers || []).find((x) => x.id === id); if (item) openTransferDetailsModal(item); },
-      onAction: (action, id) => {
-        const item = transfers.find((t) => t.id === id);
-        if (action === 'edit' && item) openTransferDetailsModal(item);
-        else if (action === 'delete' && item) deleteTransfer(item.id);
-      },
-    });
-
-    if (window.lucide) window.lucide.createIcons({ root: container });
-  }
-
-  // Delete Transfer
-  async function deleteTransfer(transferId) {
-    if (!confirm('Are you sure you want to delete this stock transfer record?')) return;
-
-    await supabase.from('stock_transfer_items').delete().eq('transfer_id', transferId);
-    
-    const { error } = await supabase.from('stock_transfers').delete().eq('id', transferId);
-    if (error) {
-      Toast.error(error.message);
-    } else {
-      Toast.success('Stock transfer record deleted.');
-      await loadStockTransfers();
-    }
-  }
-
-  // Initiate Transfer Modal
-  async function openStockTransferModal() {
-    const [{ data: shops }, { data: products }] = await Promise.all([
-      supabase.from('shops').select('id, name').order('name'),
-      supabase.from('products').select('id, name').eq('shop_id', globalState.activeShopId || NIL_UUID).eq('is_active', true).is('deleted_at', null).order('name')
-    ]);
-
-    if (!shops || shops.length < 2) {
-      Toast.error('You need at least two store branches registered to initiate stock transfers.');
-      return;
-    }
-
-    const sourceShopOpts = shops.map((s) => 
-      `<option value="${s.id}" ${globalState.activeShopId === s.id ? 'selected' : ''}>${s.name}</option>`
-    ).join('');
-
-    const targetShopOpts = shops.map((s) => 
-      `<option value="${s.id}" ${globalState.activeShopId !== s.id ? 'selected' : ''}>${s.name}</option>`
-    ).join('');
-
-    const transferNo = await peekDocNumber(globalState.activeShopId, 'TOG');
-
-    Modal.open({
-      title: 'Initiate Goods Transfer (TOG)',
-      content: `
-        <form id="form-create-tog" style="display:flex; flex-direction:column; gap:12px;">
-          <div class="form-group">
-            <label>Transfer Reference #</label>
-            <input type="text" name="transfer_number" value="${transferNo}" required maxlength="40" title="Suggested automatically - you can edit it before saving" />
-          </div>
-
-          <div class="form-row" style="display:flex; gap:12px;">
-            <div class="form-group" style="flex:1;">
-              <label>Source Branch (From)</label>
-              <select name="source_shop_id" required>${sourceShopOpts}</select>
-            </div>
-            <div class="form-group" style="flex:1;">
-              <label>Target Branch (To)</label>
-              <select name="target_shop_id" required>${targetShopOpts}</select>
-            </div>
-          </div>
-
-          <hr style="margin:8px 0; border:0; border-top:1px solid var(--border-subtle);" />
-          <h4 style="margin:0; font-size:0.9rem;">Transfer Items</h4>
-
-          <div id="tog-items-container" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="tog-item-row" style="display:flex; gap:8px; align-items:center;">
-              <select class="tog-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="tog-qty-input" placeholder="Quantity" min="1" value="1" required style="flex:1;" />
-            </div>
-          </div>
-
-          <button type="button" class="btn btn-outline btn-sm" id="btn-add-tog-row" style="align-self:flex-start;">+ Add Another Item</button>
-
-          <button type="submit" class="btn btn-teal-primary btn-block" style="margin-top:12px;">Submit Transfer</button>
-        </form>
-      `,
-      onOpen: () => {
-        const rowContainer = document.getElementById('tog-items-container');
-        const addRowBtn = document.getElementById('btn-add-tog-row');
-
-        if (addRowBtn && rowContainer) {
-          addRowBtn.onclick = () => {
-            const newRow = document.createElement('div');
-            newRow.className = 'tog-item-row';
-            newRow.style.cssText = 'display:flex; gap:8px; align-items:center; margin-top:6px;';
-            newRow.innerHTML = `
-              <select class="tog-prod-select" required style="flex:2;">
-                ${products.map(p => `<option value="${p.id}">${p.name}</option>`).join('')}
-              </select>
-              <input type="number" class="tog-qty-input" placeholder="Quantity" min="1" value="1" required style="flex:1;" />
-              <button type="button" class="btn btn-outline btn-sm text-danger btn-remove-row" style="padding:4px 8px;">&times;</button>
-            `;
-            
-            newRow.querySelector('.btn-remove-row').onclick = () => newRow.remove();
-            rowContainer.appendChild(newRow);
-          };
-        }
-      },
-      onSubmit: async (fd) => {
-        if (fd.source_shop_id === fd.target_shop_id) {
-          Toast.error('Source and Target branches cannot be the same.');
-          return;
-        }
-
-        const rows = document.querySelectorAll('.tog-item-row');
-        const lineItems = [];
-
-        rows.forEach((r) => {
-          const prodId = r.querySelector('.tog-prod-select').value;
-          const qty = parseFloat(r.querySelector('.tog-qty-input').value) || 0;
-          lineItems.push({ product_id: prodId, quantity: qty });
-        });
-
-        const togPayload = {
-          transfer_number: (fd.transfer_number || '').trim() === transferNo ? null : (fd.transfer_number || '').trim(),
-          source_shop_id: fd.source_shop_id,
-          target_shop_id: fd.target_shop_id,
-          status: 'pending',
-          initiated_by: globalState.user?.id,
-          created_at: new Date().toISOString(),
-        };
-
-        const { data: togRes, error: togErr } = await supabase
-          .from('stock_transfers')
-          .insert([togPayload])
-          .select()
-          .single();
-
-        if (togErr) {
-          Toast.error(togErr.message);
-          return;
-        }
-
-        if (lineItems.length > 0 && togRes) {
-          const itemsPayload = lineItems.map((item) => ({
-            ...item,
-            transfer_id: togRes.id,
-          }));
-
-          await supabase.from('stock_transfer_items').insert(itemsPayload);
-        }
-
-        Toast.success('Stock transfer initiated.');
-        await loadStockTransfers();
-      },
-    });
-  }
-
-  // View & Complete Transfer Modal
-  async function openTransferDetailsModal(transfer) {
-    const { data: items } = await supabase
-      .from('stock_transfer_items')
-      .select('*, products(name)')
-      .eq('transfer_id', transfer.id);
-
-    const itemsListHtml = (items || []).map((i) => `
-      <tr>
-        <td><strong>${i.products?.name || 'Product'}</strong></td>
-        <td>${i.quantity} units</td>
-      </tr>
-    `).join('');
-
-    Modal.open({
-      title: `Transfer details: ${transfer.transfer_number}`,
-      content: `
-        <div style="display:flex; flex-direction:column; gap:12px;">
-          ${docMeta([['Transfer #', transfer.transfer_number], ['Created', fmtDateTime(transfer.created_at)], ['Initiated by', transfer.profiles?.full_name], ['Completed', fmtDateTime(transfer.completed_at)], ['Total units', sum(items, (i) => i.quantity)]])}
-          <div style="display:flex; justify-content:space-between; font-size:0.875rem;">
-            <span>From: <strong>${transfer.source_shop?.name || 'Source Branch'}</strong></span>
-            <span>To: <strong>${transfer.target_shop?.name || 'Target Branch'}</strong></span>
-          </div>
-
-          <table class="data-table" style="width:100%; font-size:0.85rem; border-collapse:collapse;">
-            <thead>
-              <tr>
-                <th>Product Item</th>
-                <th>Quantity</th>
-              </tr>
-            </thead>
-            <tbody>${itemsListHtml || '<tr><td colspan="2">No items listed</td></tr>'}</tbody>
-          </table>
-
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-            <span>Current Status: <strong style="text-transform:uppercase;">${transfer.status}</strong></span>
-            <select id="tog-status-update" class="form-select-sm">
-              <option value="pending" ${transfer.status === 'pending' ? 'selected' : ''}>Pending</option>
-              <option value="in_transit" ${transfer.status === 'in_transit' ? 'selected' : ''}>In Transit</option>
-              <option value="completed" ${transfer.status === 'completed' ? 'selected' : ''}>Completed</option>
-              <option value="cancelled" ${transfer.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
-            </select>
-          </div>
-
-          <button type="button" class="btn btn-teal-primary btn-block" id="btn-save-tog-status">Update Transfer Status</button>
+  // =========================== LIST ===========================
+  async function renderList() {
+    container.innerHTML = `
+      <div class="doc-head">
+        <h3 class="doc-title">Transfer of Goods (TOG) <span class="badge badge-teal" id="tog-count">0</span></h3>
+        <div class="doc-actions">
+          ${canManage ? `<a class="btn btn-teal-primary" href="${BASE}?view=new"><i data-lucide="plus-circle" style="width:16px;height:16px;margin-right:6px;"></i> New transfer</a>` : ''}
         </div>
-      `,
-      onOpen: () => {
-        document.getElementById('btn-save-tog-status').onclick = async () => {
-          const newStatus = document.getElementById('tog-status-update').value;
-          
-          const { error } = await supabase
-            .from('stock_transfers')
-            .update({
-              status: newStatus,
-              completed_at: newStatus === 'completed' ? new Date().toISOString() : null,
-            })
-            .eq('id', transfer.id);
-
-          if (error) {
-            Toast.error(error.message);
-            return;
-          }
-
-          // Automatically transfer stock if marked as Completed
-          if (newStatus === 'completed' && items && items.length > 0) {
-            for (const item of items) {
-              // Deduct from Source
-              const { data: sourceInv } = await supabase
-                .from('inventory')
-                .select('id, quantity_on_hand')
-                .eq('shop_id', transfer.source_shop_id)
-                .eq('product_id', item.product_id)
-                .maybeSingle();
-
-              if (sourceInv) {
-                await supabase
-                  .from('inventory')
-                  .update({ quantity_on_hand: Math.max(0, Number(sourceInv.quantity_on_hand || 0) - item.quantity) })
-                  .eq('id', sourceInv.id);
-              }
-
-              // Add to Target
-              const { data: targetInv } = await supabase
-                .from('inventory')
-                .select('id, quantity_on_hand')
-                .eq('shop_id', transfer.target_shop_id)
-                .eq('product_id', item.product_id)
-                .maybeSingle();
-
-              if (targetInv) {
-                await supabase
-                  .from('inventory')
-                  .update({ quantity_on_hand: Number(targetInv.quantity_on_hand || 0) + item.quantity })
-                  .eq('id', targetInv.id);
-              } else {
-                await supabase.from('inventory').insert([{
-                  shop_id: transfer.target_shop_id,
-                  product_id: item.product_id,
-                  quantity_on_hand: item.quantity,
-                  updated_at: new Date().toISOString()
-                }]);
-              }
-            }
-          }
-
-          Toast.success('Transfer status updated.');
-          Modal.close();
-          await loadStockTransfers();
-        };
-      },
-      onSubmit: () => {},
+      </div>
+      <div class="chart-box" style="padding:0;">
+        <div id="tog-toolbar"></div>
+        <div style="overflow-x:auto;"><div id="tog-table"></div></div>
+        <div id="tog-pager"></div>
+      </div>`;
+    icons();
+    let page = 0;
+    const tb = listToolbar(container.querySelector('#tog-toolbar'), {
+      searchPlaceholder: 'Transfer number',
+      selects: [
+        { key: 'direction', label: 'Direction', options: [['', 'All'], ['out', 'Sent from this shop'], ['in', 'Coming to this shop']] },
+        { key: 'status', label: 'Status', options: [['', 'All'], ['pending', 'Draft'], ['in_transit', 'In transit'], ['completed', 'Received'], ['cancelled', 'Cancelled']] },
+      ],
+      onChange: () => { page = 0; load(); },
     });
+    cleanups.push(() => tb.destroy());
+
+    async function load() {
+      const f = tb.getValues();
+      const tableEl = container.querySelector('#tog-table');
+      tableEl.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+      const sid = activeShop || NIL_UUID;
+      let q = supabase.from('stock_transfers')
+        .select('*, source_shop:shops!source_shop_id(name), target_shop:shops!target_shop_id(name), profiles(full_name)', { count: 'exact' })
+        .or(`source_shop_id.eq.${sid},target_shop_id.eq.${sid}`)
+        .order('created_at', { ascending: false });
+      if (f.search) { const s = f.search.replace(/[%,()*]/g, ' ').trim(); if (s) q = q.ilike('transfer_number', `%${s}%`); }
+      if (f.direction === 'out') q = q.eq('source_shop_id', sid);
+      if (f.direction === 'in') q = q.eq('target_shop_id', sid);
+      if (f.status) q = q.eq('status', f.status);
+      if (f.from) q = q.gte('created_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('created_at', dayEndISO(f.to));
+      q = q.range(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px;color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+      container.querySelector('#tog-count').textContent = count ?? 0;
+      const open = (rid) => { window.location.hash = `${BASE}?view=detail&id=${rid}`; };
+      renderDataTable({
+        targetId: 'tog-table',
+        columns: [
+          { label: 'Transfer #', key: 'transfer_number', render: (v) => `<strong>${esc(v)}</strong>` },
+          { label: 'Created', key: 'created_at', render: (d) => fmtDateTime(d) },
+          { label: 'From', key: 'source_shop', render: (s) => esc(s?.name || '-') },
+          { label: 'To', key: 'target_shop', render: (s) => esc(s?.name || '-') },
+          { label: 'Direction', key: 'source_shop_id', render: (v) => (v === activeShop ? 'Outgoing' : 'Incoming') },
+          { label: 'Created by', key: 'profiles', render: (p) => esc(p?.full_name || '-') },
+          { label: 'Status', key: 'status', render: (s) => badge(s) },
+        ],
+        data: rows || [], actionLabel: 'View', onRowClick: open, onAction: (a, rid) => open(rid),
+      });
+      pager(container.querySelector('#tog-pager'), { page, pageSize: PAGE_SIZE, total: count || 0, onPage: (p) => { page = p; load(); } });
+    }
+    await load();
   }
 
-  await loadStockTransfers();
+  // =========================== NEW ===========================
+  async function renderEditor() {
+    if (!canManage) { window.location.hash = BASE; return; }
+    const shopId = activeShop || NIL_UUID;
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const [{ data: shops }, { data: products }, { data: inv }, number] = await Promise.all([
+      supabase.from('shops').select('id, name').order('name'),
+      supabase.from('products').select('id, name, sku, barcode, cost_price').eq('shop_id', shopId).eq('is_active', true).is('deleted_at', null).order('name').limit(5000),
+      supabase.from('inventory').select('product_id, quantity_on_hand').eq('shop_id', shopId).limit(10000),
+      peekDocNumber(activeShop, 'TOG'),
+    ]);
+    const mine = (shops || []).find((s) => s.id === activeShop);
+    const others = (shops || []).filter((s) => s.id !== activeShop);
+    if (!others.length) {
+      container.innerHTML = `${docHeader({ title: 'New transfer', backHref: BASE })}<div class="doc-card">You need at least one other shop in your organisation to transfer goods to.</div>`;
+      return icons();
+    }
+    const onHand = new Map((inv || []).map((r) => [r.product_id, Number(r.quantity_on_hand || 0)]));
 
-  return () => {
-    unsubs.forEach((unsub) => unsub && unsub());
-  };
+    container.innerHTML = `
+      ${docHeader({ title: 'New transfer of goods', backHref: BASE })}
+      <div class="doc-card"><div class="doc-grid">
+        <div class="form-group"><label>Transfer number</label><input type="text" id="f-number" value="${esc(number)}" maxlength="40" title="Suggested automatically - you can edit it" /></div>
+        <div class="form-group"><label>From (this shop)</label><input type="text" value="${esc(mine?.name || 'This shop')}" disabled /></div>
+        <div class="form-group"><label>To *</label><select id="f-target"><option value="">Select shop...</option>${others.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Notes</label><input type="text" id="f-notes" placeholder="e.g. Restock for weekend" /></div>
+      </div></div>
+      <div class="doc-card"><h4>Items to send</h4><div id="grid"></div></div>
+      <div class="doc-footer">
+        <div id="foot-totals" style="font-size:.9rem;">No items yet</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a class="btn btn-outline" href="${BASE}" id="btn-cancel">Cancel</a>
+          <button class="btn btn-outline" id="btn-draft">Save as draft</button>
+          <button class="btn btn-teal-primary" id="btn-dispatch">Save and dispatch now</button>
+        </div>
+      </div>`;
+    icons();
+    const grid = createLineGrid({
+      container: container.querySelector('#grid'), products: products || [], onHand,
+      qtyLabel: 'Qty to send', showCost: false, limitToOnHand: true, allowNewProduct: false,
+      onChange: () => { const t = grid.totals(); container.querySelector('#foot-totals').innerHTML = `<strong>${qtyFmt(t.units)}</strong> units`; },
+    });
+    grid.focusSearch();
+    const guard = (e) => { if (grid.isDirty() && !confirm('Discard this transfer? Nothing has been saved yet.')) e.preventDefault(); };
+    container.querySelector('#doc-back-link').addEventListener('click', guard);
+    container.querySelector('#btn-cancel').addEventListener('click', guard);
+
+    const btns = [container.querySelector('#btn-draft'), container.querySelector('#btn-dispatch')];
+    async function save(dispatchNow) {
+      const target = container.querySelector('#f-target').value;
+      if (!target) return Toast.error('Select the shop you are sending to.');
+      const errs = grid.validate();
+      if (errs.length) return Toast.error(errs[0]);
+      btns.forEach((b) => (b.disabled = true));
+      const typed = container.querySelector('#f-number').value.trim();
+      const { data: t, error } = await supabase.from('stock_transfers').insert([{
+        source_shop_id: activeShop, target_shop_id: target, status: 'pending',
+        transfer_number: typed === number ? null : typed,
+        initiated_by: globalState.user?.id, notes: container.querySelector('#f-notes').value.trim() || null,
+      }]).select().single();
+      if (error) { btns.forEach((b) => (b.disabled = false)); return Toast.error(error.code === '23505' ? 'That transfer number is already used.' : error.message); }
+      const { error: itemsErr } = await supabase.from('stock_transfer_items').insert(
+        grid.getLines().map((l) => ({ transfer_id: t.id, product_id: l.product_id, quantity: l.quantity })));
+      if (itemsErr) {
+        await supabase.from('stock_transfers').delete().eq('id', t.id);
+        btns.forEach((b) => (b.disabled = false));
+        return Toast.error(itemsErr.message);
+      }
+      if (dispatchNow) {
+        const { error: dErr } = await supabase.rpc('dispatch_transfer', { p_transfer_id: t.id });
+        if (dErr) Toast.error(`Saved as a draft, but it could not be dispatched: ${dErr.message}`);
+        else Toast.success(`${t.transfer_number} dispatched. Stock has left this shop.`);
+      } else {
+        Toast.success(`${t.transfer_number} saved as a draft. No stock has moved yet.`);
+      }
+      window.location.hash = `${BASE}?view=detail&id=${t.id}`;
+    }
+    btns[0].onclick = () => save(false);
+    btns[1].onclick = () => save(true);
+  }
+
+  // =========================== DETAIL ===========================
+  async function renderDetail() {
+    container.innerHTML = `<p style="padding:24px;color:var(--text-muted);">Loading...</p>`;
+    const { data: t, error } = await supabase.from('stock_transfers')
+      .select('*, source_shop:shops!source_shop_id(name), target_shop:shops!target_shop_id(name), profiles(full_name)')
+      .eq('id', id).maybeSingle();
+    if (error || !t) {
+      container.innerHTML = `${docHeader({ title: 'Transfer not found', backHref: BASE })}<p style="color:var(--color-danger);">${esc(error?.message || 'This transfer does not exist or you do not have access.')}</p>`;
+      return icons();
+    }
+    const { data: items } = await supabase.from('stock_transfer_items').select('*, products(name, sku, barcode)').eq('transfer_id', id);
+    const rows = items || [];
+    const nameOf = (i) => i.product_name || i.products?.name || 'Product';
+    const isSource = t.source_shop_id === activeShop;
+    const isTarget = t.target_shop_id === activeShop;
+    const units = rows.reduce((s, i) => s + Number(i.quantity), 0);
+    const showRecv = t.status === 'completed';
+    const canReceive = canManage && isTarget && t.status === 'in_transit';
+    const canDispatch = canManage && isSource && t.status === 'pending';
+    const canCancel = canManage && isSource && (t.status === 'pending' || t.status === 'in_transit');
+
+    container.innerHTML = `
+      ${docHeader({
+        title: esc(t.transfer_number), backHref: BASE, badgeHtml: badge(t.status),
+        actionsHtml: `<button class="btn btn-outline" id="btn-print"><i data-lucide="printer" style="width:16px;height:16px;margin-right:6px;"></i> Print</button>
+          ${canDispatch ? `<button class="btn btn-teal-primary" id="btn-dispatch">Dispatch</button>` : ''}
+          ${canCancel ? `<button class="btn btn-outline" id="btn-cancel-t" style="color:var(--color-danger);">${t.status === 'pending' ? 'Cancel draft' : 'Cancel and return stock'}</button>` : ''}`,
+      })}
+      ${t.status === 'cancelled' ? `<div class="doc-banner">Cancelled ${t.cancelled_at ? fmtDateTime(t.cancelled_at) : ''}${t.cancel_reason ? ` - ${esc(t.cancel_reason)}` : ''}.</div>` : ''}
+      ${t.status === 'in_transit' && isTarget ? `<div class="doc-banner" style="background:#fff4e5;color:#b54708;">These goods are on their way to you. Check them below and confirm what you received.</div>` : ''}
+      <div class="doc-card">${docMeta([
+        ['From', t.source_shop?.name], ['To', t.target_shop?.name], ['Created', fmtDateTime(t.created_at)], ['Created by', t.profiles?.full_name],
+        ['Dispatched', t.dispatched_at ? fmtDateTime(t.dispatched_at) : ''], ['Received', t.status === 'completed' ? fmtDateTime(t.completed_at) : ''], ['Notes', t.notes],
+      ])}</div>
+      <div class="doc-card"><h4>Items</h4>
+        <div style="overflow-x:auto;"><table class="doc-lines">
+          <thead><tr><th>#</th><th>Product</th><th class="num">Sent</th>${showRecv ? '<th class="num">Received</th><th class="num">Short</th>' : ''}${canReceive ? '<th class="num">Receive</th>' : ''}</tr></thead>
+          <tbody>${rows.map((i, n) => `<tr data-item="${i.id}"><td>${n + 1}</td>
+            <td><strong>${esc(nameOf(i))}</strong>${i.product_barcode || i.products?.barcode ? `<br><small style="color:var(--text-muted);">${esc(i.product_barcode || i.products?.barcode)}</small>` : ''}</td>
+            <td class="num">${qtyFmt(i.quantity)}</td>
+            ${showRecv ? `<td class="num">${i.received_quantity == null ? qtyFmt(i.quantity) : qtyFmt(i.received_quantity)}</td><td class="num">${qtyFmt(i.quantity - (i.received_quantity ?? i.quantity))}</td>` : ''}
+            ${canReceive ? `<td style="width:130px;"><input type="number" class="rc-qty" min="0" max="${i.quantity}" step="any" value="${i.quantity}" /></td>` : ''}</tr>`).join('')}
+          </tbody>
+          <tfoot><tr><td colspan="2">${rows.length} item(s)</td><td class="num">${qtyFmt(units)}</td>${showRecv ? '<td></td><td></td>' : ''}${canReceive ? '<td></td>' : ''}</tr></tfoot>
+        </table></div>
+        ${canReceive ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:14px;flex-wrap:wrap;">
+          <small style="color:var(--text-muted);">Anything you do not receive is returned to ${esc(t.source_shop?.name || 'the sending shop')}'s stock.</small>
+          <button class="btn btn-teal-primary" id="btn-receive">Confirm receipt and add to stock</button></div>` : ''}
+      </div>`;
+    icons();
+
+    const run = async (btn, fn, okMsg) => {
+      btn.disabled = true;
+      const { error: err } = await fn();
+      if (err) { btn.disabled = false; return Toast.error(err.message); }
+      Toast.success(okMsg);
+      renderDetail();
+    };
+    container.querySelector('#btn-print').onclick = () => printDocument(`Transfer ${t.transfer_number}`, `
+      <h2>Transfer of Goods ${esc(t.transfer_number)}</h2>
+      <div class="meta"><div>From: ${esc(t.source_shop?.name || '-')}</div><div>To: ${esc(t.target_shop?.name || '-')}</div>
+      <div>Created: ${esc(fmtDateTime(t.created_at))}</div><div>Status: ${esc((ST[t.status] || [t.status])[0])}</div></div>
+      <table><thead><tr><th>#</th><th>Product</th><th class="r">Sent</th>${showRecv ? '<th class="r">Received</th>' : ''}</tr></thead><tbody>
+      ${rows.map((i, n) => `<tr><td>${n + 1}</td><td>${esc(nameOf(i))}</td><td class="r">${qtyFmt(i.quantity)}</td>${showRecv ? `<td class="r">${qtyFmt(i.received_quantity ?? i.quantity)}</td>` : ''}</tr>`).join('')}
+      </tbody><tfoot><tr><td colspan="2">Total</td><td class="r">${qtyFmt(units)}</td>${showRecv ? '<td></td>' : ''}</tr></tfoot></table>
+      ${t.notes ? `<p>Notes: ${esc(t.notes)}</p>` : ''}`);
+
+    const dBtn = container.querySelector('#btn-dispatch');
+    if (dBtn) dBtn.onclick = () => {
+      if (!confirm(`Dispatch ${t.transfer_number}? ${qtyFmt(units)} unit(s) will be removed from ${t.source_shop?.name || 'this shop'} now.`)) return;
+      run(dBtn, () => supabase.rpc('dispatch_transfer', { p_transfer_id: id }), 'Dispatched. Stock has left this shop.');
+    };
+    const cBtn = container.querySelector('#btn-cancel-t');
+    if (cBtn) cBtn.onclick = () => {
+      const reason = prompt(t.status === 'pending' ? 'Reason for cancelling this draft?' : 'Reason for cancelling? The stock will be put back in this shop.');
+      if (reason === null) return;
+      run(cBtn, () => supabase.rpc('cancel_transfer', { p_transfer_id: id, p_reason: reason.trim() || null }), 'Transfer cancelled.');
+    };
+    const rBtn = container.querySelector('#btn-receive');
+    if (rBtn) rBtn.onclick = () => {
+      const received = [...container.querySelectorAll('tr[data-item]')].map((tr) => ({
+        item_id: tr.dataset.item, qty: Number(tr.querySelector('.rc-qty').value),
+      }));
+      const bad = received.find((r) => !(r.qty >= 0));
+      if (bad) return Toast.error('Enter a valid received quantity for every item.');
+      const short = rows.filter((i) => (received.find((r) => r.item_id === i.id)?.qty ?? i.quantity) < i.quantity).length;
+      if (short && !confirm(`${short} item(s) are short. The missing quantity goes back to the sending shop. Continue?`)) return;
+      run(rBtn, () => supabase.rpc('receive_transfer', { p_transfer_id: id, p_received: received }), 'Received. Stock added to this shop.');
+    };
+  }
+
+  if (view === 'new') await renderEditor();
+  else if (view === 'detail' && id) await renderDetail();
+  else await renderList();
+  return () => cleanups.forEach((fn) => fn && fn());
 }

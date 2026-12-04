@@ -1,3 +1,4 @@
+import { mountDateRangeFilter } from './DateRangeFilter.js';
 // Shared building blocks for full-page documents (GRN, PRN, PO, Transfers, ...):
 // back-arrow header, list toolbar with filters, pager, print helper.
 export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -38,6 +39,9 @@ export function ensureDocStyles() {
   .doc-status{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.75rem;font-weight:600}
   .doc-status.posted{background:#e6f6f2;color:#0f766e}
   .doc-status.cancelled{background:#fdecec;color:#b42318}
+  .doc-status.draft{background:#eef2f6;color:#475467}
+  .doc-status.transit{background:#fff4e5;color:#b54708}
+  .doc-toolbar .date-chip{min-height:38px;padding:0 12px}
   .doc-banner{padding:10px 14px;border-radius:8px;background:#fdecec;color:#b42318;font-size:.85rem;margin-bottom:16px}
   `;
   document.head.appendChild(s);
@@ -62,28 +66,33 @@ export function listToolbar(el, { searchPlaceholder = 'Search...', selects = [],
       <div class="form-group"><label>${esc(s.label)}</label>
         <select data-filter="${s.key}">${s.options.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select>
       </div>`).join('')}
-    ${dates ? `
-      <div class="form-group"><label>From</label><input type="date" id="tb-from" /></div>
-      <div class="form-group"><label>To</label><input type="date" id="tb-to" /></div>` : ''}
+    ${dates ? `<div class="form-group"><label>Date</label><div id="tb-dates"></div></div>` : ''}
     <button type="button" class="btn btn-outline btn-sm" id="tb-clear">Clear</button>`;
   el.classList.add('doc-toolbar');
 
   let timer;
   const fire = () => onChange && onChange();
   el.querySelector('#tb-search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(fire, 300); });
-  el.querySelectorAll('select, input[type=date]').forEach((x) => x.addEventListener('change', fire));
+  el.querySelectorAll('select').forEach((x) => x.addEventListener('change', fire));
+  // the SAME calendar picker the dashboard uses (shared component), starting with no date applied
+  const dateCtl = dates
+    ? mountDateRangeFilter(el.querySelector('#tb-dates'), { optional: true, onChange: () => fire() })
+    : null;
   el.querySelector('#tb-clear').onclick = () => {
-    el.querySelectorAll('input').forEach((i) => (i.value = ''));
+    el.querySelector('#tb-search').value = '';
     el.querySelectorAll('select').forEach((s) => (s.selectedIndex = 0));
+    if (dateCtl) dateCtl.setRange(null);
     fire();
   };
   return {
     getValues() {
       const v = { search: el.querySelector('#tb-search').value.trim(), from: '', to: '' };
       el.querySelectorAll('select[data-filter]').forEach((s) => (v[s.dataset.filter] = s.value));
-      if (dates) { v.from = el.querySelector('#tb-from').value; v.to = el.querySelector('#tb-to').value; }
+      const r = dateCtl && dateCtl.getRange();
+      if (r) { v.from = r.start; v.to = r.end; }
       return v;
     },
+    destroy() { if (dateCtl) dateCtl.destroy(); },   // removes the calendar popover from <body>
   };
 }
 

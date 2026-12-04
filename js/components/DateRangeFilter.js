@@ -27,18 +27,26 @@ export function endOfDayISO(dateStr) { return new Date(`${dateStr}T23:59:59.999`
  * @param {boolean} [allowFuture] - if false (default), dates after today are disabled (greyed, struck through)
  * @param {(range:{start:string,end:string,label:string,startISO:string,endISO:string})=>void} onChange
  */
-export function mountDateRangeFilter(container, { initial, allowFuture = false, onChange } = {}) {
-  let start = initial?.start || todayStr();
+export function mountDateRangeFilter(container, { initial, allowFuture = false, optional = false, onChange } = {}) {
+  // optional=true is for list/filter pages: it starts with NO date applied ("All dates"), shows just the
+  // calendar button (same popover as the dashboard) and a small x to clear the range again.
+  let start = initial?.start || (optional ? null : todayStr());
   let end = initial?.end || start;
   let popoverOpen = false;
 
   // Staged selection inside the open calendar - only becomes the real filter when "Apply" is pressed
-  let viewDate = new Date(`${end}T00:00:00`);
-  let stageStart = start;
-  let stageEnd = end;
+  let viewDate = new Date(`${end || todayStr()}T00:00:00`);
+  let stageStart = start || todayStr();
+  let stageEnd = end || todayStr();
   let pickPhase = 'start';   // 'start' = next click begins a new selection; 'end' = next click completes the range
 
-  container.innerHTML = `
+  container.innerHTML = optional ? `
+    <div class="qs-daterange" style="display:inline-flex; gap:6px; align-items:center;">
+      <button type="button" class="date-chip" data-qs-toggle title="Filter by date" style="display:inline-flex; align-items:center; gap:6px;">
+        <i data-lucide="calendar" style="width:14px; height:14px;"></i><span data-qs-label>All dates</span>
+      </button>
+      <button type="button" class="date-chip" data-qs-clear title="Clear dates" style="display:none;">&times;</button>
+    </div>` : `
     <div class="qs-daterange" style="display:inline-flex; gap:8px; align-items:center;">
       <button type="button" class="date-chip" data-qs-today>Today</button>
       <button type="button" class="date-chip" data-qs-toggle style="display:inline-flex; align-items:center; gap:6px;">
@@ -55,13 +63,22 @@ export function mountDateRangeFilter(container, { initial, allowFuture = false, 
   const todayBtn = container.querySelector('[data-qs-today]');
   const toggleBtn = container.querySelector('[data-qs-toggle]');
   const label = container.querySelector('[data-qs-label]');
+  const clearBtn = container.querySelector('[data-qs-clear]');
 
   function fire() {
+    if (!start) { onChange?.(null); return; }   // optional mode: dates cleared
     const range = { start, end, label: start === end ? dayLabel(start) : `${dayLabel(start)} - ${dayLabel(end)}`, startISO: startOfDayISO(start), endISO: endOfDayISO(end) };
     onChange?.(range);
   }
 
   function renderActiveState() {
+    if (optional) {
+      toggleBtn.classList.toggle('active', !!start);
+      label.textContent = !start ? 'All dates' : (start === end ? dayLabel(start) : `${dayLabel(start)} - ${dayLabel(end)}`);
+      if (clearBtn) clearBtn.style.display = start ? '' : 'none';
+      if (window.lucide) window.lucide.createIcons({ root: container });
+      return;
+    }
     const isToday = start === todayStr() && end === start;
     todayBtn.classList.toggle('active', isToday);
     toggleBtn.classList.toggle('active', !isToday);
@@ -181,8 +198,8 @@ export function mountDateRangeFilter(container, { initial, allowFuture = false, 
     closePopover();
   }
   function openPopover() {
-    stageStart = start; stageEnd = end; pickPhase = 'start';
-    viewDate = new Date(`${end}T00:00:00`);
+    stageStart = start || todayStr(); stageEnd = end || todayStr(); pickPhase = 'start';
+    viewDate = new Date(`${end || todayStr()}T00:00:00`);
     renderCalendar();
     pop.style.display = 'block';
     popoverOpen = true;
@@ -192,7 +209,8 @@ export function mountDateRangeFilter(container, { initial, allowFuture = false, 
     window.addEventListener('resize', positionPopover);
   }
 
-  todayBtn.onclick = () => { start = todayStr(); end = start; renderActiveState(); fire(); };
+  if (todayBtn) todayBtn.onclick = () => { start = todayStr(); end = start; renderActiveState(); fire(); };
+  if (clearBtn) clearBtn.onclick = () => { start = null; end = null; renderActiveState(); fire(); };
   toggleBtn.onclick = () => (popoverOpen ? closePopover() : openPopover());
 
   const onDocClick = (e) => {
@@ -208,8 +226,8 @@ export function mountDateRangeFilter(container, { initial, allowFuture = false, 
   renderActiveState();
 
   return {
-    getRange: () => ({ start, end, label: start === end ? dayLabel(start) : `${dayLabel(start)} - ${dayLabel(end)}`, startISO: startOfDayISO(start), endISO: endOfDayISO(end) }),
-    setRange(s, e = s) { start = s; end = e; renderActiveState(); },
+    getRange: () => !start ? null : ({ start, end, label: start === end ? dayLabel(start) : `${dayLabel(start)} - ${dayLabel(end)}`, startISO: startOfDayISO(start), endISO: endOfDayISO(end) }),
+    setRange(s, e = s) { start = s || null; end = s ? e : null; renderActiveState(); },
     destroy: () => {
       document.removeEventListener('click', onDocClick, true);
       closePopover();

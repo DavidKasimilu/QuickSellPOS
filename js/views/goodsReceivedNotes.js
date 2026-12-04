@@ -51,6 +51,7 @@ export async function mount(container, activeTab, queryParams) {
       ],
       onChange: () => { page = 0; load(); },
     });
+    cleanups.push(() => tb.destroy());
 
     async function load() {
       const f = tb.getValues();
