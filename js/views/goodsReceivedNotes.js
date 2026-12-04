@@ -221,26 +221,12 @@ export async function mount(container) {
             grn_id: grnRes.id,
           }));
 
-          await supabase.from('grn_items').insert(itemsPayload);
-
-          // Update product stock levels automatically
-          for (const item of lineItems) {
-            const { data: inv } = await supabase
-              .from('inventory')
-              .select('id, quantity_on_hand')
-              .eq('shop_id', globalState.activeShopId)
-              .eq('product_id', item.product_id)
-              .maybeSingle();
-
-            if (inv) {
-              await supabase
-                .from('inventory')
-                .update({
-                  quantity_on_hand: Number(inv.quantity_on_hand || 0) + item.quantity_received,
-                  updated_at: new Date().toISOString()
-                })
-                .eq('id', inv.id);
-            }
+          // Stock is added by the database (trigger on grn_items) in the same step as the lines.
+          const { error: itemsErr } = await supabase.from('grn_items').insert(itemsPayload);
+          if (itemsErr) {
+            await supabase.from('goods_received_notes').delete().eq('id', grnRes.id);
+            Toast.error(itemsErr.message);
+            return;
           }
         }
 

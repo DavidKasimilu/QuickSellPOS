@@ -4,6 +4,7 @@ import { Modal } from '../components/Modal.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
 import { docMeta, fmtDateTime } from '../components/DocMeta.js';
+import { postStockMovement } from '../stock.js';
 import { scoped } from '../tenant.js';
 
 export async function mount(container) {
@@ -223,35 +224,35 @@ export async function mount(container) {
           created_at: new Date().toISOString(),
         };
 
-        // 1. Insert Stock Adjustment Log
-        const { error: saErr } = await supabase.from('stock_adjustments').insert([saPayload]);
+        if (!rawQty || rawQty <= 0) {
+          Toast.error('Enter a quantity greater than zero.');
+          return;
+        }
 
+        // 1. Record the adjustment
+        const { data: saRow, error: saErr } = await supabase
+          .from('stock_adjustments').insert([saPayload]).select('id').single();
         if (saErr) {
           Toast.error(saErr.message);
           return;
         }
 
-        // 2. Update Product Inventory Table
-        const { data: inv } = await supabase
-          .from('inventory')
-          .select('id, quantity_on_hand')
-          .eq('shop_id', globalState.activeShopId)
-          .eq('product_id', prodId)
-          .maybeSingle();
-
-        if (inv) {
-          const newQty = Math.max(0, Number(inv.quantity_on_hand || 0) + qtyDelta);
-          await supabase
-            .from('inventory')
-            .update({ quantity_on_hand: newQty, updated_at: new Date().toISOString() })
-            .eq('id', inv.id);
-        } else {
-          await supabase.from('inventory').insert([{
-            shop_id: globalState.activeShopId,
-            product_id: prodId,
-            quantity_on_hand: Math.max(0, qtyDelta),
-            updated_at: new Date().toISOString(),
-          }]);
+        // 2. Change stock + write the ledger in one database step (creates the stock row if missing,
+        //    refuses to remove more than is on hand)
+        try {
+          await postStockMovement({
+            shopId: globalState.activeShopId,
+            productId: prodId,
+            qty: qtyDelta,
+            type: `adjustment_${adjType}`,
+            docType: 'STOCK_ADJ',
+            docId: saRow.id,
+            reference: fd.reason || null,
+          });
+        } catch (e) {
+          await supabase.from('stock_adjustments').delete().eq('id', saRow.id);
+          Toast.error(e.message);
+          return;
         }
 
         Toast.success('Stock adjustment applied and inventory updated.');

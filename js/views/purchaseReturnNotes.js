@@ -220,31 +220,15 @@ export async function mount(container) {
             prn_id: prnRes.id,
           }));
 
-          await supabase.from('prn_items').insert(itemsPayload);
-
-          // Deduct returned items from available inventory
-          for (const item of lineItems) {
-            const { data: inv } = await supabase
-              .from('inventory')
-              .select('id, quantity_on_hand')
-              .eq('shop_id', globalState.activeShopId)
-              .eq('product_id', item.product_id)
-              .maybeSingle();
-
-            if (inv) {
-              const currentQty = Number(inv.quantity_on_hand || 0);
-              await supabase
-                .from('inventory')
-                .update({
-                  quantity_on_hand: Math.max(0, currentQty - item.quantity),
-                  updated_at: new Date().toISOString()
-                })
-                .eq('id', inv.id);
-            }
+          const { error: itemsErr } = await supabase.from('prn_items').insert(itemsPayload);
+          if (itemsErr) {
+            await supabase.from('purchase_return_notes').delete().eq('id', prnRes.id);
+            Toast.error(itemsErr.message);
+            return;
           }
         }
 
-        Toast.success('Purchase Return Note issued and stock adjusted.');
+        Toast.success('Return note saved as draft. Stock is deducted when you set it to Dispatched.');
         await loadPurchaseReturnNotes();
       },
     });
