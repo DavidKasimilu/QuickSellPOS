@@ -2,10 +2,13 @@ import { supabase } from '../supabaseClient.js';
 import { globalState } from '../state.js';
 import { renderDataTable } from '../components/DataTable.js';
 import { Toast } from '../components/Toast.js';
+import { listToolbar, pager, esc, qtyFmt, money, dayStartISO, dayEndISO } from '../components/DocPage.js';
 
-export async function mount(container) {
+export async function mount(container, routeKey) {
   const currency = globalState.preferences?.currency || 'KES';
-  let activeTab = 'valuation'; // 'valuation' | 'reorder' | 'movements'
+  // the Inventory History Report menu entry opens the movement log; the others open Valuation
+  let activeTab = routeKey === 'inventory-history-report' ? 'movements' : 'valuation'; // 'valuation' | 'reorder' | 'movements'
+  let movementsToolbar = null;
   let unsubs = [];
 
   container.innerHTML = `
@@ -196,44 +199,82 @@ export async function mount(container) {
   // =========================================================================
   // 3. Stock Movement Logs
   // =========================================================================
+  const MOVE_TYPES = {
+    sale: 'Sale', purchase: 'Goods received (GRN)', purchase_cancel: 'GRN cancelled',
+    purchase_return: 'Returned to supplier', purchase_return_cancel: 'Return cancelled',
+    adjustment_addition: 'Adjustment: addition', adjustment_deduction: 'Adjustment: deduction',
+    adjustment_damage: 'Adjustment: damage', adjustment_loss: 'Adjustment: loss / theft',
+    transfer_out: 'Transfer sent', transfer_in: 'Transfer received', transfer_shortfall_return: 'Transfer shortfall returned',
+    transfer_cancel_return: 'Transfer cancelled (returned)', count_adjustment: 'Stock count',
+  };
+  // older rows written before the ledger was introduced use other names / unsigned numbers
+  const LEGACY = { GRN: 'Goods received (old)', SA_DAMAGE: 'Damage (old)', SA_LOSS: 'Loss (old)', SA_ADDITION: 'Addition (old)', SA_DEDUCTION: 'Deduction (old)', SA_COUNT: 'Count (old)' };
+  const signed = (r) => (['SA_DAMAGE', 'SA_LOSS', 'SA_DEDUCTION'].includes(r.transaction_type) ? -Math.abs(Number(r.quantity)) : Number(r.quantity));
+
   async function renderMovementsReport(target) {
-    let query = supabase
-      .from('stock_adjustments')
-      .select('*, products(name, barcode), profiles(full_name)')
-      .eq('shop_id', globalState.activeShopId)
-      .order('created_at', { ascending: false });
-
-    const { data: movements, error } = await query;
-    if (error) {
-      target.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${error.message}</p>`;
-      return;
-    }
-
-    renderDataTable({
-      targetId: 'inventory-report-table-content',
-      columns: [
-        { label: 'Product Item', key: 'products', render: (p) => `<strong>${p?.name || 'Product'}</strong>` },
-        { label: 'Movement Type', key: 'adjustment_type', render: (t) => `<span class="badge">${(t || 'Adjustment').toUpperCase()}</span>` },
-        { 
-          label: 'Quantity Change', 
-          key: 'quantity_delta', 
-          render: (delta) => {
-            const val = Number(delta || 0);
-            const color = val >= 0 ? 'var(--teal-600)' : 'var(--color-danger)';
-            return `<strong style="color:${color};">${val > 0 ? `+${val}` : val}</strong>`;
-          } 
-        },
-        { label: 'Reason / Remarks', key: 'reason', render: (r) => r || '-' },
-        { label: 'Logged By', key: 'profiles', render: (p) => p?.full_name || 'Staff' },
-        { label: 'Timestamp', key: 'created_at', render: (d) => new Date(d).toLocaleString() },
-      ],
-      data: movements || [],
+    if (movementsToolbar) { movementsToolbar.destroy(); movementsToolbar = null; }
+    const shop = globalState.activeShopId;
+    target.innerHTML = `<div id="mv-toolbar"></div><div style="overflow-x:auto;"><div id="mv-table"></div></div><div id="mv-pager"></div>`;
+    let page = 0;
+    const PAGE = 50;
+    movementsToolbar = listToolbar(target.querySelector('#mv-toolbar'), {
+      searchPlaceholder: 'Product name',
+      selects: [{ key: 'type', label: 'Movement', options: [['', 'All movements'], ...Object.entries(MOVE_TYPES)] }],
+      onChange: () => { page = 0; load(); },
     });
+
+    async function load() {
+      const f = movementsToolbar.getValues();
+      const tableEl = target.querySelector('#mv-table');
+      tableEl.innerHTML = `<p style="padding:24px; color:var(--text-muted);">Loading...</p>`;
+      let ids = null;
+      if (f.search) {
+        const t = f.search.replace(/[%,()*]/g, ' ').trim();
+        const { data: ps } = await supabase.from('products').select('id').eq('shop_id', shop).ilike('name', `%${t}%`).limit(300);
+        ids = (ps || []).map((p) => p.id);
+      }
+      let q = supabase.from('inventory_transactions').select('*', { count: 'exact' }).eq('shop_id', shop).order('created_at', { ascending: false });
+      if (ids) q = q.in('product_id', ids.length ? ids : ['00000000-0000-0000-0000-000000000000']);
+      if (f.type) q = q.eq('transaction_type', f.type);
+      if (f.from) q = q.gte('created_at', dayStartISO(f.from));
+      if (f.to) q = q.lte('created_at', dayEndISO(f.to));
+      q = q.range(page * PAGE, page * PAGE + PAGE - 1);
+      const { data: rows, count, error } = await q;
+      if (error) { tableEl.innerHTML = `<p style="padding:20px; color:var(--color-danger);">${esc(error.message)}</p>`; return; }
+
+      const pIds = [...new Set((rows || []).map((r) => r.product_id))];
+      const uIds = [...new Set((rows || []).map((r) => r.created_by).filter(Boolean))];
+      const [{ data: prods }, { data: users }] = await Promise.all([
+        pIds.length ? supabase.from('products').select('id, name').in('id', pIds) : { data: [] },
+        uIds.length ? supabase.from('profiles').select('id, full_name').in('id', uIds) : { data: [] },
+      ]);
+      const pName = new Map((prods || []).map((p) => [p.id, p.name]));
+      const uName = new Map((users || []).map((u) => [u.id, u.full_name]));
+
+      renderDataTable({
+        targetId: 'mv-table',
+        showDefaultAction: false,
+        columns: [
+          { label: 'Date', key: 'created_at', render: (d) => new Date(d).toLocaleString() },
+          { label: 'Product', key: 'product_id', render: (pid) => `<strong>${esc(pName.get(pid) || 'Product')}</strong>` },
+          { label: 'Movement', key: 'transaction_type', render: (t) => esc(MOVE_TYPES[t] || LEGACY[t] || t || '-') },
+          { label: 'Change', key: 'quantity', align: 'right', render: (_, r) => { const v = signed(r); return `<strong style="color:${v >= 0 ? 'var(--teal-600)' : 'var(--color-danger)'};">${v > 0 ? '+' : ''}${qtyFmt(v)}</strong>`; } },
+          { label: 'Stock after', key: 'balance_after', align: 'right', render: (b) => (b == null ? '-' : qtyFmt(b)) },
+          { label: 'Document', key: 'reference', render: (r) => esc(r || '-') },
+          { label: 'By', key: 'created_by', render: (u) => esc(uName.get(u) || '-') },
+        ],
+        data: rows || [],
+      });
+      pager(target.querySelector('#mv-pager'), { page, pageSize: PAGE, total: count || 0, onPage: (p) => { page = p; load(); } });
+    }
+    await load();
   }
 
+  container.querySelectorAll('[data-report-tab]').forEach((b) => b.classList.toggle('active', b.dataset.reportTab === activeTab));
   await loadActiveReportTab();
 
   return () => {
     unsubs.forEach((unsub) => unsub && unsub());
+    if (movementsToolbar) movementsToolbar.destroy();
   };
 }
